@@ -11,6 +11,32 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-01 — The int8 kernels run on ARMv8.0 cores without SDOT
+
+Hand: Defender (Claude, phone-1), branch `claude/armv8-neon-nodot`, based on `f60b1a5`.
+Every NEON int8 kernel — per-token Q4_0, Q8_0, Q5_0, Q6_K and Q4_K, batched Q4_0, Q5_0 and
+Q4_K, and `nt_act_block_sums` — sat behind `__ARM_FEATURE_DOTPROD`. A core without SDOT — Cortex-A53,
+the Arduino UNO Q's QRB2210 — took the scalar loops instead. `nt_sdot` is now the one place
+the instruction is spelled: `vdotq_s32` where the core has it, and on ARMv8.0 two `vmull_s8`,
+two `vpaddlq_s16` and a `vpaddq_s32`, which produce the same four lane sums exactly. The
+guards read `NT_HAS_SDOT_PATH` (NEON on AArch64), so the kernels themselves are unchanged and
+the dotprod build compiles to the same instructions.
+
+Proof, Galaxy A56, Ubuntu chroot (gcc 13.3): with `ARM_SIMD=0` the compiler has no dotprod
+(`test_qmatmul` carries 0 `sdot`, 199 `smull`), and the full `make -k test` returns 0 in
+7m19s; the default build, which the probe gives `-march=armv8.2-a+dotprod+i8mm`, returns 0
+in 7m15s. Replacing the high half of the products in `nt_sdot` with the low half turns
+`test_qmatmul` red (14 FAIL). In Termux (clang) `test_qmatmul` passes 46/46 with and without
+dotprod. A static `-march=armv8-a` `infer_llama`, Qwen2.5-0.5B, 64 tokens at temperature 0,
+`taskset -c 4-7` on the A720 cores, decode before → after: Q4_K_M 15.2 → 34.4 t/s, Q4_0
+11.6 → 42.4 t/s. The generated text of the ARMv8.0 build equals the dotprod build's for
+Q4_K_M, Q4_0 and Q5_0; for Q4_K_M the old scalar loop already differed from both after
+about forty tokens, because the K-quant kernels sum their floats in another order.
+On the Arduino UNO Q itself (QRB2210, four Cortex-A53, Debian 13), the static ARMv8.0
+Harness `notorch`, the same prompt and length, two runs each: Q4_K_M decode 4.2 → 7.4 t/s
+and prefill 7.0 → 10.5 t/s; Q4_0 decode 3.4 → 9.5 t/s and prefill 10.2 → 12.6 t/s, with the
+Q4_0 text identical before and after.
+
 ## 2026-11-28 — Tests quote the fixture paths they hand to the shell
 
 Hand: Defender (Claude, phone-1), branch `claude/termux-tmpdir`, after merging `5b0264a`.

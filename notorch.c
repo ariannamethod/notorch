@@ -21,6 +21,26 @@
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+/* nt_sdot: SDOT where the core has it, and the same four sums built by hand where it does
+ * not. Each lane of vdotq_s32 adds four adjacent int8 products to the accumulator. ARMv8.0
+ * cores (Cortex-A53, the UNO Q's QRB2210) lack the instruction, and the int8 kernels used to
+ * fall back to scalar loops there. Two widening multiplies give the sixteen products as int16,
+ * which they always fit (|-128 * -128| = 16384), pairwise widening adds fold them to eight
+ * int32, and one pairwise add folds those into the four lanes SDOT would have written. Every
+ * step is exact integer arithmetic, so a kernel written against SDOT computes the same bits on
+ * either kind of core. */
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#if defined(__ARM_FEATURE_DOTPROD)
+#define nt_sdot vdotq_s32
+#else
+static inline int32x4_t nt_sdot(int32x4_t acc, int8x16_t a, int8x16_t b) {
+    int16x8_t lo = vmull_s8(vget_low_s8(a), vget_low_s8(b));
+    int16x8_t hi = vmull_high_s8(a, b);
+    return vaddq_s32(acc, vpaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi)));
+}
+#endif
+#define NT_HAS_SDOT_PATH 1
+#endif
 #if defined(__linux__)
 #include <sched.h>
 #endif
@@ -7184,18 +7204,18 @@ int nt_quantize_row(const float *x, void *dst, int k, int dtype) {
 }
 
 /* SUM(qa) per 32-value block, which is what Q5_0's -16 bias and Q4_K's affine minimum lift
- * out of the integer dot. NEON where SDOT exists — a dot against a vector of ones is exactly
- * the sum, and the pairwise adds come free — and a plain loop elsewhere. Either way the
+ * out of the integer dot. NEON on AArch64 — a dot against a vector of ones is exactly the
+ * sum, through SDOT or nt_sdot's ARMv8.0 form — and a plain loop elsewhere. Either way the
  * result is an exact integer, so the two agree bit for bit and the kernels do not care which
  * one ran. */
 static void nt_act_block_sums(const int8_t *qa, int k, int32_t *asum) {
     int nb = k / 32;
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#if defined(NT_HAS_SDOT_PATH)
     const int8x16_t one8 = vdupq_n_s8(1);
     for (int b = 0; b < nb; b++) {
         const int8_t *p = qa + (long)b * 32;
-        int32x4_t t = vdotq_s32(vdupq_n_s32(0), one8, vld1q_s8(p));
-        t = vdotq_s32(t, one8, vld1q_s8(p + 16));
+        int32x4_t t = nt_sdot(vdupq_n_s32(0), one8, vld1q_s8(p));
+        t = nt_sdot(t, one8, vld1q_s8(p + 16));
         asum[b] = vaddvq_s32(t);
     }
 #else
@@ -7316,7 +7336,7 @@ static void nt_q4_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
         }
     }
 }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(NT_HAS_SDOT_PATH)
 #include <arm_neon.h>
 static void nt_q4_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
                             const float *da, const int32_t *asum,
@@ -7338,8 +7358,8 @@ static void nt_q4_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
             int8x16_t qlo = vld1q_s8(qab);                                // qa[0..15]
             int8x16_t qhi = vld1q_s8(qab + 16);                           // qa[16..31]
             int32x4_t s4 = vdupq_n_s32(0);
-            s4 = vdotq_s32(s4, lo, qlo);                                  // 16 int8-MAC
-            s4 = vdotq_s32(s4, hi, qhi);                                  // 16 int8-MAC
+            s4 = nt_sdot(s4, lo, qlo);                                  // 16 int8-MAC
+            s4 = nt_sdot(s4, hi, qhi);                                  // 16 int8-MAC
             acc += d_w * da[b] * (float)vaddvq_s32(s4);                   // horizontal sum
         }
         out[row] = acc;
@@ -7423,7 +7443,7 @@ static void nt_q8_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
         out[row] = acc;
     }
 }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(NT_HAS_SDOT_PATH)
 static void nt_q8_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
                             const float *da, const int32_t *asum,
                             int r0, int r1, int k) {
@@ -7438,8 +7458,8 @@ static void nt_q8_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
             const int8_t *wq  = (const int8_t *)(blk + 2);
             const int8_t *qab = qa + (long)b * 32;
             int32x4_t s4 = vdupq_n_s32(0);
-            s4 = vdotq_s32(s4, vld1q_s8(wq),      vld1q_s8(qab));         // elems 0..15
-            s4 = vdotq_s32(s4, vld1q_s8(wq + 16), vld1q_s8(qab + 16));    // elems 16..31
+            s4 = nt_sdot(s4, vld1q_s8(wq),      vld1q_s8(qab));         // elems 0..15
+            s4 = nt_sdot(s4, vld1q_s8(wq + 16), vld1q_s8(qab + 16));    // elems 16..31
             acc += d_w * da[b] * (float)vaddvq_s32(s4);
         }
         out[row] = acc;
@@ -7486,7 +7506,7 @@ static void nt_q8_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
 // vdup/vcombine/vtst/and quartet the high-bit expansion used to cost per half-block. The
 // table is 2 KB and stays resident; entries are pre-shifted to position four, which is
 // where the nibble expects the bit, so no shift is needed after the load.
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#if defined(NT_HAS_SDOT_PATH)
 static const uint64_t nt_q5_hi[256] = {
     0x0000000000000000ULL, 0x0000000000000010ULL, 0x0000000000001000ULL, 0x0000000000001010ULL,
     0x0000000000100000ULL, 0x0000000000100010ULL, 0x0000000000101000ULL, 0x0000000000101010ULL,
@@ -7612,7 +7632,7 @@ static void nt_q5_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
         out[row] = acc;
     }
 }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(NT_HAS_SDOT_PATH)
 static void nt_q5_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
                             const float *da, const int32_t *asum,
                             int r0, int r1, int k) {
@@ -7638,8 +7658,8 @@ static void nt_q5_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
                 int8x16_t hi = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(pk, 4), h1));
                 const int8_t *qab = qa + (long)(b + j) * 32;
                 int32x4_t t = vdupq_n_s32(0);
-                t = vdotq_s32(t, lo, vld1q_s8(qab));
-                t = vdotq_s32(t, hi, vld1q_s8(qab + 16));
+                t = nt_sdot(t, lo, vld1q_s8(qab));
+                t = nt_sdot(t, hi, vld1q_s8(qab + 16));
                 *sp[j] = t;
             }
             int32_t sums[4]; vst1q_s32(sums, vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3)));
@@ -7660,8 +7680,8 @@ static void nt_q5_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
             int8x16_t hi = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(pk, 4), h1));
             const int8_t *qab = qa + (long)b * 32;
             int32x4_t t = vdupq_n_s32(0);
-            t = vdotq_s32(t, lo, vld1q_s8(qab));
-            t = vdotq_s32(t, hi, vld1q_s8(qab + 16));
+            t = nt_sdot(t, lo, vld1q_s8(qab));
+            t = nt_sdot(t, hi, vld1q_s8(qab + 16));
             acc += d * da[b] * (float)(vaddvq_s32(t) - 16 * asum[b]);
         }
         out[row] = acc;
@@ -7770,7 +7790,7 @@ static void nt_q6_k_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
         }
     }
 }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(NT_HAS_SDOT_PATH)
 // The 16/32 seam that costs AVX2 a lane argument costs NEON nothing: a Q6 sub-scale
 // covers 16 values and SDOT consumes exactly 16 int8 lanes, so one sub-block is one
 // vdotq_s32 and ssum[j] is written once rather than accumulated. Q6 lands in [-32,31]
@@ -7813,10 +7833,10 @@ static void nt_q6_k_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
                         vshrq_n_u8(lb, 4), vshlq_n_u8(vshrq_n_u8(hv, 6), 4))), b32);
                     const int8_t *x = qab + n + is * 16;
                     const int32x4_t z = vdupq_n_s32(0);
-                    ssum[base + is + 0] = vaddvq_s32(vdotq_s32(z, w1, vld1q_s8(x)));
-                    ssum[base + is + 2] = vaddvq_s32(vdotq_s32(z, w2, vld1q_s8(x + 32)));
-                    ssum[base + is + 4] = vaddvq_s32(vdotq_s32(z, w3, vld1q_s8(x + 64)));
-                    ssum[base + is + 6] = vaddvq_s32(vdotq_s32(z, w4, vld1q_s8(x + 96)));
+                    ssum[base + is + 0] = vaddvq_s32(nt_sdot(z, w1, vld1q_s8(x)));
+                    ssum[base + is + 2] = vaddvq_s32(nt_sdot(z, w2, vld1q_s8(x + 32)));
+                    ssum[base + is + 4] = vaddvq_s32(nt_sdot(z, w3, vld1q_s8(x + 64)));
+                    ssum[base + is + 6] = vaddvq_s32(nt_sdot(z, w4, vld1q_s8(x + 96)));
                 }
             }
             for (int j = 0; j < 16; j++)
@@ -8196,7 +8216,7 @@ static void nt_q4_k_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
         }
     }
 }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(NT_HAS_SDOT_PATH)
 // Q4_K on NEON needs no sign trick either, for a different reason than Q6_K: the nibble is
 // already unsigned [0,15], and 15 is representable in int8, so reinterpreting it as signed
 // is the identity and plain SDOT is exact. USDOT would also serve, but it is an i8mm
@@ -8243,10 +8263,10 @@ static void nt_q4_k_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
                 const int8_t *a0 = qa + (long)(blk * 8 + 2 * p) * 32;
                 const int8_t *a1 = qa + (long)(blk * 8 + 2 * p + 1) * 32;
                 const int32x4_t z = vdupq_n_s32(0);
-                int32x4_t e = vdotq_s32(z, vreinterpretq_s8_u8(vandq_u8(q0, m4)), vld1q_s8(a0));
-                e = vdotq_s32(e, vreinterpretq_s8_u8(vandq_u8(q1, m4)), vld1q_s8(a0 + 16));
-                int32x4_t o = vdotq_s32(z, vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), vld1q_s8(a1));
-                o = vdotq_s32(o, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8(a1 + 16));
+                int32x4_t e = nt_sdot(z, vreinterpretq_s8_u8(vandq_u8(q0, m4)), vld1q_s8(a0));
+                e = nt_sdot(e, vreinterpretq_s8_u8(vandq_u8(q1, m4)), vld1q_s8(a0 + 16));
+                int32x4_t o = nt_sdot(z, vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), vld1q_s8(a1));
+                o = nt_sdot(o, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8(a1 + 16));
                 part[2 * p]     = e;
                 part[2 * p + 1] = o;
             }
@@ -8566,7 +8586,7 @@ static void nt_q4_0_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *
         }
     }
 }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(NT_HAS_SDOT_PATH)
 /* One row range against one range of activations, SDOT. Split out because the i8mm path
  * below covers rows and activations two at a time and has to hand the odd one back. */
 static void nt_q4_0_sdot_range(float *out, int m, const uint8_t *W, const int8_t *qa,
@@ -8587,8 +8607,8 @@ static void nt_q4_0_sdot_range(float *out, int m, const uint8_t *W, const int8_t
             for (int j = 0; j < jn; j++) {
                 const int8_t *qab = qa + (long)(j0 + j) * k + (long)b * 32;
                 int32x4_t s4 = vdupq_n_s32(0);
-                s4 = vdotq_s32(s4, lo, vld1q_s8(qab));
-                s4 = vdotq_s32(s4, hi, vld1q_s8(qab + 16));
+                s4 = nt_sdot(s4, lo, vld1q_s8(qab));
+                s4 = nt_sdot(s4, hi, vld1q_s8(qab + 16));
                 acc[j] += d_w * da[(long)(j0 + j) * nb + b] * (float)vaddvq_s32(s4);
             }
         }
@@ -8660,8 +8680,8 @@ static void nt_q4_0_rows_i8mm(float *out, int m, const uint8_t *W, const int8_t 
             if (jpair < jn) {                    /* odd activation: SDOT against both rows */
                 const int8_t *x = qa + (long)(j0 + jpair) * k + (long)b * 32;
                 int8x16_t X0 = vld1q_s8(x), X1 = vld1q_s8(x + 16);
-                int32x4_t t0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, X0), hi0, X1);
-                int32x4_t t1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo1, X0), hi1, X1);
+                int32x4_t t0 = nt_sdot(nt_sdot(vdupq_n_s32(0), lo0, X0), hi0, X1);
+                int32x4_t t1 = nt_sdot(nt_sdot(vdupq_n_s32(0), lo1, X0), hi1, X1);
                 float daj = da[(long)(j0 + jpair) * nb + b];
                 acc0[jpair] += d0 * daj * (float)vaddvq_s32(t0);
                 acc1[jpair] += d1 * daj * (float)vaddvq_s32(t1);
@@ -8847,7 +8867,7 @@ static void nt_q4_k_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *
         }
     }
 }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#elif defined(NT_HAS_SDOT_PATH)
 static void nt_q4_k_rows_i8n_sdot(float *out, int m, const uint8_t *W, const int8_t *qa,
                                   const float *da, const int32_t *asum,
                                   int r0, int r1, int k, int j0, int jn) {
@@ -8884,10 +8904,10 @@ static void nt_q4_k_rows_i8n_sdot(float *out, int m, const uint8_t *W, const int
                     const int8_t *a0 = qa + (long)(j0 + j) * k + (long)sub_e * 32;
                     const int8_t *a1 = a0 + 32;
                     const int32x4_t z = vdupq_n_s32(0);
-                    int32x4_t e = vdotq_s32(z, e0, vld1q_s8(a0));
-                    e = vdotq_s32(e, e1, vld1q_s8(a0 + 16));
-                    int32x4_t o = vdotq_s32(z, o0, vld1q_s8(a1));
-                    o = vdotq_s32(o, o1, vld1q_s8(a1 + 16));
+                    int32x4_t e = nt_sdot(z, e0, vld1q_s8(a0));
+                    e = nt_sdot(e, e1, vld1q_s8(a0 + 16));
+                    int32x4_t o = nt_sdot(z, o0, vld1q_s8(a1));
+                    o = nt_sdot(o, o1, vld1q_s8(a1 + 16));
                     dotbuf[j][2 * p]     = vaddvq_s32(e);
                     dotbuf[j][2 * p + 1] = vaddvq_s32(o);
                 }
@@ -8992,10 +9012,10 @@ static void nt_q4_k_rows_i8mm(float *out, int m, const uint8_t *W, const int8_t 
                     int8x16_t X0 = vld1q_s8(x),      X1 = vld1q_s8(x + 16);
                     int8x16_t X2 = vld1q_s8(x + 32), X3 = vld1q_s8(x + 48);
                     const int32x4_t z = vdupq_n_s32(0);
-                    int32_t e0v = vaddvq_s32(vdotq_s32(vdotq_s32(z, e00, X0), e01, X1));
-                    int32_t o0v = vaddvq_s32(vdotq_s32(vdotq_s32(z, o00, X2), o01, X3));
-                    int32_t e1v = vaddvq_s32(vdotq_s32(vdotq_s32(z, e10, X0), e11, X1));
-                    int32_t o1v = vaddvq_s32(vdotq_s32(vdotq_s32(z, o10, X2), o11, X3));
+                    int32_t e0v = vaddvq_s32(nt_sdot(nt_sdot(z, e00, X0), e01, X1));
+                    int32_t o0v = vaddvq_s32(nt_sdot(nt_sdot(z, o00, X2), o01, X3));
+                    int32_t e1v = vaddvq_s32(nt_sdot(nt_sdot(z, e10, X0), e11, X1));
+                    int32_t o1v = vaddvq_s32(nt_sdot(nt_sdot(z, o10, X2), o11, X3));
                     dotbuf0[jpair][2*p]     = e0v;
                     dotbuf0[jpair][2*p + 1] = o0v;
                     dotbuf1[jpair][2*p]     = e1v;
@@ -9087,7 +9107,7 @@ static void nt_q4_k_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *
 // shift and two ORs before any dot happens), which makes it the one that gains most from
 // being done once for a tile of activations instead of once per token. The -16 bias still
 // lifts out as 16*SUM(qa), and SUM(qa) now comes precomputed per activation.
-#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#if defined(NT_HAS_SDOT_PATH)
 /* One block of Q5_0 unpacked: elements 0-15 and 16-31, the -16 bias still lifted out. */
 #define NT_Q5_0_UNPACK(blk, lo, hi)                                                        \
     uint8x16_t h0_ = vreinterpretq_u8_u64(vcombine_u64(                                    \
@@ -9113,8 +9133,8 @@ static void nt_q5_0_sdot_range(float *out, int m, const uint8_t *W, const int8_t
             NT_Q5_0_UNPACK(blk, lo, hi);
             for (int j = 0; j < jn; j++) {
                 const int8_t *qab = qa + (long)(j0 + j) * k + (long)b * 32;
-                int32x4_t t = vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(qab));
-                t = vdotq_s32(t, hi, vld1q_s8(qab + 16));
+                int32x4_t t = nt_sdot(vdupq_n_s32(0), lo, vld1q_s8(qab));
+                t = nt_sdot(t, hi, vld1q_s8(qab + 16));
                 acc[j] += d * da[(long)(j0 + j) * nb + b]
                         * (float)(vaddvq_s32(t) - 16 * asum[(long)(j0 + j) * nb + b]);
             }
@@ -9164,8 +9184,8 @@ static void nt_q5_0_rows_i8mm(float *out, int m, const uint8_t *W, const int8_t 
             if (jpair < jn) {
                 const int8_t *x = qa + (long)(j0 + jpair) * k + (long)b * 32;
                 int8x16_t X0 = vld1q_s8(x), X1 = vld1q_s8(x + 16);
-                int32x4_t t0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, X0), hi0, X1);
-                int32x4_t t1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo1, X0), hi1, X1);
+                int32x4_t t0 = nt_sdot(nt_sdot(vdupq_n_s32(0), lo0, X0), hi0, X1);
+                int32x4_t t1 = nt_sdot(nt_sdot(vdupq_n_s32(0), lo1, X0), hi1, X1);
                 long oj = (long)(j0 + jpair) * nb + b;
                 acc0[jpair] += d0 * da[oj] * (float)(vaddvq_s32(t0) - 16 * asum[oj]);
                 acc1[jpair] += d1 * da[oj] * (float)(vaddvq_s32(t1) - 16 * asum[oj]);
@@ -9284,8 +9304,8 @@ static void nt_q6_k_rows_i8mm(float *out, int m, const uint8_t *W, const int8_t 
                         int8x16_t U[4] = { u1, u2, u3, u4 }, V[4] = { v1, v2, v3, v4 };
                         for (int q = 0; q < 4; q++) {
                             int8x16_t xv = vld1q_s8(x + q * 32);
-                            ss0[jpair][base + is + 2 * q] = vaddvq_s32(vdotq_s32(z, U[q], xv));
-                            ss1[jpair][base + is + 2 * q] = vaddvq_s32(vdotq_s32(z, V[q], xv));
+                            ss0[jpair][base + is + 2 * q] = vaddvq_s32(nt_sdot(z, U[q], xv));
+                            ss1[jpair][base + is + 2 * q] = vaddvq_s32(nt_sdot(z, V[q], xv));
                         }
                     }
                 }
@@ -9354,10 +9374,10 @@ static void nt_q6_k_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *
                             const int8_t *x = qa + (long)(j0 + j) * k + (long)blk * 256
                                             + nn + is * 16;
                             const int32x4_t z = vdupq_n_s32(0);
-                            ssum[j][base + is + 0] = vaddvq_s32(vdotq_s32(z, w1, vld1q_s8(x)));
-                            ssum[j][base + is + 2] = vaddvq_s32(vdotq_s32(z, w2, vld1q_s8(x + 32)));
-                            ssum[j][base + is + 4] = vaddvq_s32(vdotq_s32(z, w3, vld1q_s8(x + 64)));
-                            ssum[j][base + is + 6] = vaddvq_s32(vdotq_s32(z, w4, vld1q_s8(x + 96)));
+                            ssum[j][base + is + 0] = vaddvq_s32(nt_sdot(z, w1, vld1q_s8(x)));
+                            ssum[j][base + is + 2] = vaddvq_s32(nt_sdot(z, w2, vld1q_s8(x + 32)));
+                            ssum[j][base + is + 4] = vaddvq_s32(nt_sdot(z, w3, vld1q_s8(x + 64)));
+                            ssum[j][base + is + 6] = vaddvq_s32(nt_sdot(z, w4, vld1q_s8(x + 96)));
                         }
                     }
                 }
@@ -9389,8 +9409,8 @@ static void nt_q8_0_sdot_range(float *out, int m, const uint8_t *W, const int8_t
             int8x16_t w1 = vld1q_s8((const int8_t *)(blk + 18));
             for (int j = 0; j < jn; j++) {
                 const int8_t *qab = qa + (long)(j0 + j) * k + (long)b * 32;
-                int32x4_t t = vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(qab));
-                t = vdotq_s32(t, w1, vld1q_s8(qab + 16));
+                int32x4_t t = nt_sdot(vdupq_n_s32(0), w0, vld1q_s8(qab));
+                t = nt_sdot(t, w1, vld1q_s8(qab + 16));
                 acc[j] += d * da[(long)(j0 + j) * nb + b] * (float)vaddvq_s32(t);
             }
         }
@@ -9438,8 +9458,8 @@ static void nt_q8_0_rows_i8mm(float *out, int m, const uint8_t *W, const int8_t 
             if (jpair < jn) {
                 const int8_t *x = qa + (long)(j0 + jpair) * k + (long)b * 32;
                 int8x16_t X0 = vld1q_s8(x), X1 = vld1q_s8(x + 16);
-                int32x4_t t0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w00, X0), w01, X1);
-                int32x4_t t1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w10, X0), w11, X1);
+                int32x4_t t0 = nt_sdot(nt_sdot(vdupq_n_s32(0), w00, X0), w01, X1);
+                int32x4_t t1 = nt_sdot(nt_sdot(vdupq_n_s32(0), w10, X0), w11, X1);
                 float daj = da[(long)(j0 + jpair) * nb + b];
                 acc0[jpair] += d0 * daj * (float)vaddvq_s32(t0);
                 acc1[jpair] += d1 * daj * (float)vaddvq_s32(t1);
