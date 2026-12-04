@@ -11,6 +11,29 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-04 — EmbeddingGemma 2 attention runs through the BLAS backend
+
+Hand: Claude (Opus 5.5, neo), branch `claude/eg2-attention-blas`, based on `a3f6bef`.
+The encoder computed attention as one scalar dot product per (token, head, key) and rebuilt
+the RoPE `powf`/`cosf`/`sinf` for every token and every head; under `BLAS=1` a single core ran
+those loops while Accelerate waited (macOS `sample`, 8 s: 4497 samples in `eg2_encode`, about
+240 in libBLAS). Attention is now, per head, `nt_blas_mmT` for Q·Kᵀ and `nt_blas_mm` for P·V
+over blocks of 128 query rows, so the score buffer is 128×n and never n×n. Keys outside a
+row's window or masked out are −inf before the softmax, as in the per-row form. The RoPE
+cos/sin table is built once per layer geometry and shared by all heads. With Accelerate the
+GELU tanh goes through `vvtanhf`; other builds keep `tanhf`.
+
+Proof, MacBook Neo (A18 Pro, 8 GB, Apple clang, `BLAS=1`): `test_embeddinggemma2` passes in
+the scalar and the BLAS build; moving the window's upper bound in by one turns it red (rc 2),
+and the restored file (same sha) passes again. The 34 frozen EG3 queries in ID mode match the
+recorded vectors to 1.788e-7. On 50 documents of a Claude Code session (26 408 tokens,
+`--condition document`) wall time goes 315.25 s → 34.66 s and encode time 306.6 s → 26.4 s;
+the vectors move by at most 3.28e-7 against the old build. llama.cpp `59b7165` on the same
+input, with the ggml-org BF16 GGUF converted from the same revision `f9972ac2`: cosine to
+notorch min 1.000000, max abs difference 7.2e-5; CPU BF16 48.18 s with 2 threads (58.09 s
+with 6), Metal BF16 14.51 s, Metal Q8_0 14.61 s. `llama-embedding` needs `--no-escape` for
+such input: it expands `\n` inside a document and splits it.
+
 ## 2026-12-04 — Q4_0 regrouped four rows to a stream for cores with SDOT: the A56 decodes within 7% of llama.cpp
 
 Hand: Defender (Claude, phone-1), branch `claude/a720-q4-regroup`, on top of
