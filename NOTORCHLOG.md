@@ -11,6 +11,43 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-04 — Q4_0 regrouped four rows to a stream for cores with SDOT: the A56 decodes within 7% of llama.cpp
+
+Hand: Defender (Claude, phone-1), branch `claude/a720-q4-regroup`, on top of
+`claude/regroup-followup`. On the A56's Cortex-A720 the row-major Q4_0 kernel pays for every
+(row, block) a horizontal add across the SDOT lanes, a scalar conversion and a scalar fma.
+`nt_q4_0_repack4` regroups a Q4_0 matrix four rows to a stream (`NT_DTYPE_Q4_0X4`, 72 bytes
+per group and block in the eight-byte runs of llama.cpp's `block_q4_0x4`, nibbles XOR 8):
+eight SDOTs against duplicated eight-byte activation runs leave the four rows' sums in the
+lanes of one vector, sixteen times over, and a four-bit fixed-point conversion divides them
+back exactly, so the scales and the float tail are vector work for four rows. Every row's
+fmaf per block in ascending order is the row-major one: the same bits. It exists only on
+builds with SDOT, the eight-row layout only on builds without, and `wt_regroup` takes
+whichever the build has. `tests/test_q4_0x8.c` became `tests/test_q4_0_regroup.c` and holds
+both layouts to the row-major bits — per token, over ragged ranges, batched, threaded, plus a
+12-row shape that only the four-row layout takes. Red controls on the A56: the two halves of
+the lane reduction swapped fail 16 of 18, the ragged-row helper reading the wrong half of a
+row fails 6 of 18.
+
+One A720 core, one 4864x896 matvec (scratch prototype, bits identical): 7.0 → 3.7 cycles per
+(row, block); 151936x896: 6.5 → 3.5. Four A720 cores through `nt_qmatmul_i8`: 4864x896
+0.14 → 0.07 ms, 896x4864 0.15 → 0.09 ms, the 151936x896 head 4.16 → 3.90 ms — the head is
+DRAM bandwidth now, about 19.6 GB/s.
+
+The Harness on the A56, Qwen2.5-0.5B Q4_0, 47-token prompt, 64 tokens at temperature 0,
+`taskset -c 4-7`, each run started only once the BIG and MID zones were at 46 °C or below,
+rotated with llama.cpp `59b7165` (`llama-bench -p 47 -n 64 -t 4`) on the same file:
+
+|           | before          | four-row        | llama.cpp       |
+|-----------|-----------------|-----------------|-----------------|
+| prefill   | 114.0 / 131.2   | 151.3 / 145.2   | 123.55 / 154.57 |
+| decode    | 49.9 / 56.7     | 59.1 / 58.8     | 60.62 / 63.11   |
+
+Text byte-identical (md5 `6ae65491…`). The regrouped copies cost memory while the GGUF stays
+mapped: resident before the first run 0.36 → 0.62 GiB. What is left of decode is the head
+at DRAM speed and three small matvecs per layer for q, k and v, each with its own activation
+quantization and dispatch (qkv 9.3% of a decode at 8 GB/s, against 17.8 for the FFN).
+
 ## 2026-12-04 — one regrouped copy of the head; test_qmatvec joins make test
 
 Hand: Defender (Claude, phone-1), branch `claude/regroup-followup`, based on `beb2c78`. The

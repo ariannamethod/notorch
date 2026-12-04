@@ -151,7 +151,7 @@ static void *llama_load(gguf_file *gf, nt_dims *dims) {
     if (!m->has_output_weight) fprintf(stderr, "  (tied embeddings)\n");
     fprintf(stderr, "  rope: %s | weights: packed%s", m->rope_neox ? "neox" : "norm",
             m->tok_emb.use_i8 ? " (int8 dot)" : "");
-    if (regrouped) fprintf(stderr, ", %d Q4_0 regrouped eight rows to a stream", regrouped);
+    if (regrouped) fprintf(stderr, ", %d Q4_0 regrouped for the int8 kernels", regrouped);
     fprintf(stderr, "\n");
 
     dims->n_layers = m->n_layers;

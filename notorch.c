@@ -7429,7 +7429,7 @@ static void nt_q4_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
  * A nibble n XOR 8 read as a signed nibble is n - 8, so two shifts sign-extend it in place
  * of a mask and a subtraction. The integers are the ones the Q4_0 kernels form and every
  * row's float tail is fmaf(d_w * d_a, s, acc) per block in ascending order, so a regrouped
- * matrix gives the bits of the row-major one; tests/test_q4_0x8.c holds it to that. */
+ * matrix gives the bits of the row-major one; tests/test_q4_0_regroup.c holds it to that. */
 #if defined(NT_HAS_SDOT_PATH) && !defined(__ARM_FEATURE_DOTPROD)
 #define NT_HAS_Q4_0X8 1
 #define NT_Q4X8_GB 144   /* bytes per (group, block) */
@@ -7506,6 +7506,102 @@ static void nt_q4_0x8_groups_i8(float *out, const uint8_t *W, const int8_t *qa,
 }
 #endif
 
+/* Q4_0 regrouped four rows to a stream (NT_DTYPE_Q4_0X4), for cores with SDOT.
+ *
+ * On the A56's Cortex-A720 the row-major kernel pays for every (row, block) a horizontal add
+ * across the SDOT lanes, a scalar conversion and a scalar fma: 7.0 cycles per (row, block) on
+ * one core for a 4864x896 matrix. Four rows of one block side by side, in the eight-byte runs
+ * of llama.cpp's block_q4_0x4, let eight SDOTs against duplicated eight-byte activation runs
+ * leave the four rows' sums in the lanes of one vector, so the conversion, the scales and the
+ * float tail become vector work for four rows: 3.7 cycles in the same measurement.
+ *
+ * Per (group of four rows, block), 72 bytes — the same 18 per row and block as Q4_0: four f16
+ * scales, then the sixteen-byte runs [r0 bytes 0-7 | r1 bytes 0-7], [r2 0-7 | r3 0-7],
+ * [r0 8-15 | r1 8-15], [r2 8-15 | r3 8-15], every nibble XOR 8. A byte shifted left by four is
+ * then sixteen times its low nibble minus 8, the byte masked with 0xF0 sixteen times its high
+ * one, so the SDOT sums are sixteen times the row-major ones and a fixed-point conversion by
+ * four bits divides them back exactly. Every row's fmaf(d_w * d_a, s, acc) per block in
+ * ascending order is the row-major one, so the results are the same bits;
+ * tests/test_q4_0_regroup.c holds it to that. */
+#if defined(NT_HAS_SDOT_PATH) && defined(__ARM_FEATURE_DOTPROD)
+#define NT_HAS_Q4_0X4 1
+#define NT_Q4X4_GB 72   /* bytes per (group, block) */
+
+/* The four runs of a (group, block), low nibbles shifted up and high nibbles masked. */
+static inline void nt_q4x4_unpack(const uint8_t *p, int8x16_t *lo, int8x16_t *hi) {
+    const int8x16_t high = vdupq_n_s8((int8_t)0xF0);
+    _Pragma("GCC unroll 4")
+    for (int i = 0; i < 4; i++) {
+        const int8x16_t x = vld1q_s8((const int8_t *)p + 8 + 16 * i);
+        lo[i] = vshlq_n_s8(x, 4);
+        hi[i] = vandq_s8(x, high);
+    }
+}
+
+/* Rows 0-3 of a group against one activation block: their sums times sixteen, one per lane. */
+static inline int32x4_t nt_q4x4_dot(const int8x16_t *lo, const int8x16_t *hi, const int8_t *q) {
+    const int8x16_t a0 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *)q));
+    const int8x16_t a1 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *)q + 1));
+    const int8x16_t a2 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *)q + 2));
+    const int8x16_t a3 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *)q + 3));
+    int32x4_t s0 = vdotq_s32(vdupq_n_s32(0), lo[0], a0);
+    int32x4_t s1 = vdotq_s32(vdupq_n_s32(0), lo[1], a0);
+    s0 = vdotq_s32(s0, lo[2], a1);
+    s1 = vdotq_s32(s1, lo[3], a1);
+    s0 = vdotq_s32(s0, hi[0], a2);
+    s1 = vdotq_s32(s1, hi[1], a2);
+    s0 = vdotq_s32(s0, hi[2], a3);
+    s1 = vdotq_s32(s1, hi[3], a3);
+    return vpaddq_s32(s0, s1);
+}
+
+/* One row of a regrouped matrix: the rows at the ragged edges of a range, same arithmetic. */
+static float nt_q4_0x4_row(const uint8_t *W, int row, const int8_t *qa, const float *da, int nb) {
+    const int r = row & 3, off = 8 + 16 * (r >> 1) + 8 * (r & 1);
+    const uint8_t *p = W + (long)(row >> 2) * nb * NT_Q4X4_GB;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++, p += NT_Q4X4_GB) {
+        const int8x16_t x = vcombine_s8(vld1_s8((const int8_t *)p + off),
+                                        vld1_s8((const int8_t *)p + off + 32));
+        const int8_t *q = qa + (long)b * 32;
+        int32x4_t s = vdotq_s32(vdupq_n_s32(0), vshrq_n_s8(vshlq_n_s8(x, 4), 4), vld1q_s8(q));
+        s = vdotq_s32(s, vshrq_n_s8(x, 4), vld1q_s8(q + 16));
+        const float d_w = nt_f16_to_f32((uint16_t)(p[2 * r] | (p[2 * r + 1] << 8)));
+        acc = fmaf(d_w * da[b], (float)vaddvq_s32(s), acc);
+    }
+    return acc;
+}
+
+static void nt_q4_0x4_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
+                              const float *da, const int32_t *asum,
+                              int r0, int r1, int k) {
+    (void)asum;
+    const int nb = k / 32;
+    int row = r0;
+    for (; row < r1 && (row & 3); row++) out[row] = nt_q4_0x4_row(W, row, qa, da, nb);
+    for (; row + 4 <= r1; row += 4) {
+        const uint8_t *p = W + (long)(row >> 2) * nb * NT_Q4X4_GB;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (int b = 0; b < nb; b++, p += NT_Q4X4_GB) {
+            int8x16_t lo[4], hi[4];
+            nt_q4x4_unpack(p, lo, hi);
+            const float32x4_t s = vcvtq_n_f32_s32(nt_q4x4_dot(lo, hi, qa + (long)b * 32), 4);
+            const float32x4_t d = vmulq_n_f32(vcvt_f32_f16(vld1_f16((const __fp16 *)p)), da[b]);
+            acc = vfmaq_f32(acc, d, s);
+        }
+        vst1q_f32(out + row, acc);
+    }
+    for (; row < r1; row++) out[row] = nt_q4_0x4_row(W, row, qa, da, nb);
+}
+
+/* The same over whole groups of four rows, which is how the fan-outs cut a regrouped matrix. */
+static void nt_q4_0x4_groups_i8(float *out, const uint8_t *W, const int8_t *qa,
+                                const float *da, const int32_t *asum,
+                                int g0, int g1, int k) {
+    nt_q4_0x4_rows_i8(out, W, qa, da, asum, g0 * 4, g1 * 4, k);
+}
+#endif
+
 uint8_t *nt_q4_0_repack8(const uint8_t *W, int rows, int cols) {
 #if defined(NT_HAS_Q4_0X8)
     if (!W || rows <= 0 || cols <= 0 || rows % 8 || cols % 32) return NULL;
@@ -7520,6 +7616,31 @@ uint8_t *nt_q4_0_repack8(const uint8_t *W, int rows, int cols) {
                 d[2 * r] = blk[0];
                 d[2 * r + 1] = blk[1];
                 for (int i = 0; i < 16; i++) d[16 + 16 * r + i] = blk[2 + i] ^ 0x88;
+            }
+        }
+    return R;
+#else
+    (void)W; (void)rows; (void)cols;
+    return NULL;                             /* no regrouped kernel on this build */
+#endif
+}
+
+uint8_t *nt_q4_0_repack4(const uint8_t *W, int rows, int cols) {
+#if defined(NT_HAS_Q4_0X4)
+    if (!W || rows <= 0 || cols <= 0 || rows % 4 || cols % 32) return NULL;
+    const long nb = cols / 32;
+    uint8_t *R = (uint8_t *)malloc((size_t)(rows / 4) * (size_t)nb * NT_Q4X4_GB);
+    if (!R) return NULL;
+    for (long g = 0; g < rows / 4; g++)
+        for (long b = 0; b < nb; b++) {
+            uint8_t *d = R + (g * nb + b) * NT_Q4X4_GB;
+            for (int r = 0; r < 4; r++) {
+                const uint8_t *blk = W + ((g * 4 + r) * nb + b) * 18;
+                d[2 * r] = blk[0];
+                d[2 * r + 1] = blk[1];
+                for (int h = 0; h < 2; h++)
+                    for (int i = 0; i < 8; i++)
+                        d[8 + 32 * h + 16 * (r >> 1) + 8 * (r & 1) + i] = blk[2 + 8 * h + i] ^ 0x88;
             }
         }
     return R;
@@ -8486,6 +8607,9 @@ static nt_qrows_i8_fn nt_qrows_i8_for(int dtype, int k) {
 #if defined(NT_HAS_Q4_0X8)
     case NT_DTYPE_Q4_0X8: return nt_q4_0x8_rows_i8;
 #endif
+#if defined(NT_HAS_Q4_0X4)
+    case NT_DTYPE_Q4_0X4: return nt_q4_0x4_rows_i8;
+#endif
     default: return NULL;
     }
 }
@@ -8522,7 +8646,7 @@ int nt_qmatvec_i8(float *out, const uint8_t *Wq, int dtype,
      * zeroes its per-layer section on a non-zero return. */
     if (!out || !Wq || !x || m <= 0 || k <= 0) return -1;
     if (dtype != 2 && dtype != 6 && dtype != 8 && dtype != 12 && dtype != 14 &&
-        dtype != NT_DTYPE_Q4_0X8)
+        dtype != NT_DTYPE_Q4_0X8 && dtype != NT_DTYPE_Q4_0X4)
         return -1;                          /* Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, regrouped Q4_0 */
     if (k % 32) return -1;
     if ((dtype == 12 || dtype == 14) && (k % 256)) return -1;
@@ -8550,6 +8674,9 @@ int nt_qmatvec_i8(float *out, const uint8_t *Wq, int dtype,
 #if defined(NT_HAS_Q4_0X8)
     /* from here on m counts what the fan-out cuts: groups of eight for a regrouped matrix */
     if (dtype == NT_DTYPE_Q4_0X8 && m % 8 == 0) { fn = nt_q4_0x8_groups_i8; m /= 8; }
+#endif
+#if defined(NT_HAS_Q4_0X4)
+    if (dtype == NT_DTYPE_Q4_0X4 && m % 4 == 0) { fn = nt_q4_0x4_groups_i8; m /= 4; }
 #endif
     if (inline_only) {
         fn(out, Wq, qa, da, asum, 0, m, k);
@@ -8936,7 +9063,7 @@ static void nt_q4_0_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *
 /* The batched twin of nt_q4_0x8_rows_i8: a group of eight rows against a tile of
  * activations, the weights read once per tile. Per (row, activation) the same integers and
  * the same fmaf per block in ascending order, so a column of the result is the per-token
- * result bit for bit — tests/test_qmatmul and tests/test_q4_0x8 assert both. */
+ * result bit for bit — tests/test_qmatmul and tests/test_q4_0_regroup assert both. */
 static void nt_q4_0x8_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *qa,
                                const float *da, const int32_t *asum,
                                int r0, int r1, int k, int n) {
@@ -8997,6 +9124,55 @@ static void nt_q4_0x8_groups_i8n(float *out, int mg, const uint8_t *W, const int
                                  const float *da, const int32_t *asum,
                                  int g0, int g1, int k, int n) {
     nt_q4_0x8_rows_i8n(out, mg * 8, W, qa, da, asum, g0 * 8, g1 * 8, k, n);
+}
+#endif
+
+#if defined(NT_HAS_Q4_0X4)
+/* The batched twin of nt_q4_0x4_rows_i8: a group of four rows unpacked once per block and
+ * dotted against a tile of activations. Per (row, activation) the same integers and the same
+ * fmaf per block in ascending order, so a column of the result is the per-token result bit
+ * for bit. */
+static void nt_q4_0x4_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *qa,
+                               const float *da, const int32_t *asum,
+                               int r0, int r1, int k, int n) {
+    (void)asum;
+    const int nb = k / 32;
+    const int tile = nt_qmm_tile(k);
+    for (int j0 = 0; j0 < n; j0 += tile) {
+        const int jn = n - j0 < tile ? n - j0 : tile;
+        int row = r0;
+        for (; row < r1 && (row & 3); row++)
+            for (int j = 0; j < jn; j++)
+                out[(long)(j0 + j) * m + row] =
+                    nt_q4_0x4_row(W, row, qa + (long)(j0 + j) * k, da + (long)(j0 + j) * nb, nb);
+        for (; row + 4 <= r1; row += 4) {
+            const uint8_t *p = W + (long)(row >> 2) * nb * NT_Q4X4_GB;
+            float32x4_t acc[NT_QMM_TILE];
+            for (int j = 0; j < jn; j++) acc[j] = vdupq_n_f32(0.0f);
+            for (int b = 0; b < nb; b++, p += NT_Q4X4_GB) {
+                const float32x4_t d = vcvt_f32_f16(vld1_f16((const __fp16 *)p));
+                int8x16_t lo[4], hi[4];
+                nt_q4x4_unpack(p, lo, hi);
+                for (int j = 0; j < jn; j++) {
+                    const int32x4_t s = nt_q4x4_dot(lo, hi, qa + (long)(j0 + j) * k + (long)b * 32);
+                    acc[j] = vfmaq_f32(acc[j], vmulq_n_f32(d, da[(long)(j0 + j) * nb + b]),
+                                       vcvtq_n_f32_s32(s, 4));
+                }
+            }
+            for (int j = 0; j < jn; j++) vst1q_f32(out + (long)(j0 + j) * m + row, acc[j]);
+        }
+        for (; row < r1; row++)
+            for (int j = 0; j < jn; j++)
+                out[(long)(j0 + j) * m + row] =
+                    nt_q4_0x4_row(W, row, qa + (long)(j0 + j) * k, da + (long)(j0 + j) * nb, nb);
+    }
+}
+
+/* Whole groups again: mg, g0 and g1 count groups of four rows. */
+static void nt_q4_0x4_groups_i8n(float *out, int mg, const uint8_t *W, const int8_t *qa,
+                                 const float *da, const int32_t *asum,
+                                 int g0, int g1, int k, int n) {
+    nt_q4_0x4_rows_i8n(out, mg * 4, W, qa, da, asum, g0 * 4, g1 * 4, k, n);
 }
 #endif
 
@@ -10147,6 +10323,9 @@ int nt_qmatmul_i8_pre(float *out, const uint8_t *Wq, int dtype,
 #if defined(NT_HAS_Q4_0X8)
     case NT_DTYPE_Q4_0X8: fn = nt_q4_0x8_rows_i8n; break;
 #endif
+#if defined(NT_HAS_Q4_0X4)
+    case NT_DTYPE_Q4_0X4: fn = nt_q4_0x4_rows_i8n; break;
+#endif
     default: return -1;
     }
     int nt = nt_qmv_host_threads(m);
@@ -10154,6 +10333,9 @@ int nt_qmatmul_i8_pre(float *out, const uint8_t *Wq, int dtype,
 #if defined(NT_HAS_Q4_0X8)
     /* from here on m counts what the fan-out cuts: groups of eight for a regrouped matrix */
     if (dtype == NT_DTYPE_Q4_0X8 && m % 8 == 0) { fn = nt_q4_0x8_groups_i8n; m /= 8; }
+#endif
+#if defined(NT_HAS_Q4_0X4)
+    if (dtype == NT_DTYPE_Q4_0X4 && m % 4 == 0) { fn = nt_q4_0x4_groups_i8n; m /= 4; }
 #endif
     if (inline_only) {
         fn(out, m, Wq, qa, da, asum, 0, m, k, n);
@@ -10192,7 +10374,7 @@ int nt_qmatmul_i8(float *out, const uint8_t *Wq, int dtype,
     if (k % 32) return -1;
     if ((dtype == 12 || dtype == 14) && (k % 256)) return -1;
     if (dtype != 2 && dtype != 6 && dtype != 8 && dtype != 12 && dtype != 14 &&
-        dtype != NT_DTYPE_Q4_0X8) return -1;
+        dtype != NT_DTYPE_Q4_0X8 && dtype != NT_DTYPE_Q4_0X4) return -1;
 
     int nsub = k / 32;
     int8_t *qa = (int8_t *)malloc((size_t)k * (size_t)n);

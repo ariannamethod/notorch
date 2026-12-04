@@ -57,11 +57,13 @@ int wt_load(wt *w, gguf_file *gf, const char *name) {
 
 int wt_regroup(wt *w) {
     if (!w || !w->q || w->own || w->dtype != 2 || !w->use_i8) return 0;
+    int dtype = NT_DTYPE_Q4_0X8;
     uint8_t *r = nt_q4_0_repack8(w->q, w->rows, w->cols);
+    if (!r) { dtype = NT_DTYPE_Q4_0X4; r = nt_q4_0_repack4(w->q, w->rows, w->cols); }
     if (!r) return 0;
     w->q = r;
     w->own = r;
-    w->dtype = NT_DTYPE_Q4_0X8;
+    w->dtype = dtype;
     return 1;
 }
 

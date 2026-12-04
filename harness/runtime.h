@@ -40,9 +40,10 @@ typedef struct {
 
 int  wt_load(wt *w, gguf_file *gf, const char *name);
 
-/* Regroup a Q4_0 weight eight rows to a stream where the build has the kernel for that
- * layout (cores without SDOT, see nt_q4_0_repack8): same results bit for bit, about 1.5x
- * less work per row on a Cortex-A53. Returns 1 when it did; q and dtype then name the copy,
+/* Regroup a Q4_0 weight where the build has a kernel for a regrouped layout — eight rows to
+ * a stream on cores without SDOT (nt_q4_0_repack8, about 1.5x less work per row on a
+ * Cortex-A53), four rows on cores with it (nt_q4_0_repack4): same results bit for bit.
+ * Returns 1 when it did; q and dtype then name the copy,
  * which own holds for the caller to free. Call it only for a weight that is read through
  * qmv / qmm alone — a slice by wt_expert or a row read by offset expects row-major bytes. */
 int  wt_regroup(wt *w);
