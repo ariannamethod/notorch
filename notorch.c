@@ -7374,35 +7374,7 @@ static void nt_q4_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
     for (int row = r0; row < r1; row++) {
         const uint8_t *rb = W + (long)row * nb * 18;
         float acc = 0.0f;
-        int b = 0;
-#if !defined(__ARM_FEATURE_DOTPROD)
-        /* An in-order A53 waits on every link of one block's chain — load, unpack, four
-         * multiply-accumulates, the horizontal sum, the conversion — about 41 cycles a block
-         * on the UNO Q. Four blocks of the same row are four independent chains that overlap,
-         * while the row stays one sequential stream; one pairwise reduction yields their four
-         * sums. The float tail still takes the blocks one by one in ascending order, each as
-         * fmaf(d_w * d_a, s, acc), so the bits are those of the single-block loop below. */
-        for (; b + 4 <= nb; b += 4) {
-            int16x8_t s[4];
-            float dw[4];
-            for (int u = 0; u < 4; u++) {
-                const uint8_t *blk = rb + (long)(b + u) * 18;
-                dw[u] = nt_f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
-                uint8x16_t packed = vld1q_u8(blk + 2);
-                int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask0f)), eight);
-                int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), eight);
-                s[u] = nt_mla32_narrow(lo, hi, qa + (long)(b + u) * 32);
-            }
-            const float32x4_t sf = vcvtq_f32_s32(vpaddq_s32(vpaddlq_s16(vpaddq_s16(s[0], s[1])),
-                                                            vpaddlq_s16(vpaddq_s16(s[2], s[3]))));
-            const float32x4_t t = vmulq_f32(vld1q_f32(dw), vld1q_f32(da + b));
-            acc = fmaf(vgetq_lane_f32(t, 0), vgetq_lane_f32(sf, 0), acc);
-            acc = fmaf(vgetq_lane_f32(t, 1), vgetq_lane_f32(sf, 1), acc);
-            acc = fmaf(vgetq_lane_f32(t, 2), vgetq_lane_f32(sf, 2), acc);
-            acc = fmaf(vgetq_lane_f32(t, 3), vgetq_lane_f32(sf, 3), acc);
-        }
-#endif
-        for (; b < nb; b++) {
+        for (int b = 0; b < nb; b++) {
             const uint8_t *blk = rb + (long)b * 18;
             float d_w = nt_f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
             const int8_t *qab = qa + (long)b * 32;

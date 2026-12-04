@@ -229,3 +229,4 @@ spa_text_body.dylib
 !tests/test_spa_install.py
 *.egg-info/
 test_q4_0x8
+test_qmatvec

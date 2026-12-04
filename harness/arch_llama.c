@@ -138,8 +138,10 @@ static void *llama_load(gguf_file *gf, nt_dims *dims) {
     if (missing) { llama_free(m); return NULL; }
     /* Every 2-D weight here is read through qmv / qmm alone — the embedding rows come from
      * the file through gguf_dequant_row — so each may be regrouped where the build has the
-     * kernel. Nothing changes in the results; the head and the matmuls get cheaper. */
-    int regrouped = wt_regroup(&m->tok_emb) + wt_regroup(&m->out_weight);
+     * kernel. Nothing changes in the results; the head and the matmuls get cheaper. The
+     * embedding table is regrouped only when it is also the head: with a separate
+     * output.weight nothing reads it through qmv, and its copy would be memory for nothing. */
+    int regrouped = wt_regroup(m->has_output_weight ? &m->out_weight : &m->tok_emb);
     for (int l = 0; l < nl; l++)
         regrouped += wt_regroup(&m->layers[l].wq) + wt_regroup(&m->layers[l].wk) +
                      wt_regroup(&m->layers[l].wv) + wt_regroup(&m->layers[l].wo) +
