@@ -228,3 +228,4 @@ spa_text_body.dylib
 !tests/test_spa_text.py
 !tests/test_spa_install.py
 *.egg-info/
+test_q4_0x8

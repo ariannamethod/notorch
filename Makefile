@@ -1185,6 +1185,10 @@ test_qmatmul: tests/test_qmatmul.c notorch.c notorch.h $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o test_qmatmul tests/test_qmatmul.c notorch.c -lm $(BLAS_LIBS)
 	@echo "Compiled: test_qmatmul (batched packed matmul vs per-token, $(BLAS_NAME))"
 
+test_q4_0x8: tests/test_q4_0x8.c notorch.c notorch.h $(CHUCK_HEADERS)
+	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o test_q4_0x8 tests/test_q4_0x8.c notorch.c -lm $(BLAS_LIBS)
+	@echo "Compiled: test_q4_0x8 (Q4_0 regrouped eight rows vs row-major, $(BLAS_NAME))"
+
 test_conv1d: tests/test_conv1d.c notorch.c notorch.h $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o test_conv1d tests/test_conv1d.c notorch.c -lm $(BLAS_LIBS)
 	@echo "Compiled: test_conv1d (1-D convolution against the definition, $(BLAS_NAME))"
@@ -1251,7 +1255,7 @@ test_affinity: tests/test_affinity.c notorch.c notorch.h $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o test_affinity tests/test_affinity.c notorch.c -lm $(BLAS_LIBS)
 	@echo "Compiled: test_affinity (core selection on mixed-speed machines, $(BLAS_NAME))"
 
-test: notorch_test test_spa_agent test_spa_agent_state test_spa_agent_durability test_bitnet_ops test_chuck_architect test_chuck_actions_edge test_chuck_architect_state test_chuck_architect_scenarios test_chuck_architect_future test_chuck_architect_conditioned test_chuck_architect_durability test_vision test_qpool test_qmatmul test_quantize test_gguf_write test_gguf_keys test_qmatvec_leak test_affinity test_plan_race test_wt_expert test_qgather test_f16_matvec test_q8_0_rows test_conv1d test_logmel test_residual test_multi_decode test_gemma3 test_smollm_tokenizer
+test: notorch_test test_spa_agent test_spa_agent_state test_spa_agent_durability test_bitnet_ops test_chuck_architect test_chuck_actions_edge test_chuck_architect_state test_chuck_architect_scenarios test_chuck_architect_future test_chuck_architect_conditioned test_chuck_architect_durability test_vision test_qpool test_qmatmul test_q4_0x8 test_quantize test_gguf_write test_gguf_keys test_qmatvec_leak test_affinity test_plan_race test_wt_expert test_qgather test_f16_matvec test_q8_0_rows test_conv1d test_logmel test_residual test_multi_decode test_gemma3 test_smollm_tokenizer
 	./test_pen7
 	./test_pen7_faults
 	./test_penelope
@@ -1288,6 +1292,7 @@ test: notorch_test test_spa_agent test_spa_agent_state test_spa_agent_durability
 	NT_QMV_CHUNKS=64 ./test_qpool
 	NT_QMV_SPIN=0 ./test_qpool
 	./test_qmatmul
+	./test_q4_0x8
 	./test_quantize
 	./test_gguf_write
 	./test_gguf_write rss19
@@ -1373,7 +1378,7 @@ clean:
 	rm -f test_spa_agent test_spa_agent_state test_spa_agent_durability test_bitnet_ops spa_agent_demo spa_agent.o tests/spa_state_notorch.o tests/spa_durability_agent.o
 	rm -f test_chuck_architect test_chuck_actions_edge test_chuck_architect_state test_chuck_architect_scenarios test_chuck_architect_future test_chuck_architect_conditioned test_chuck_architect_durability test_chuck_lived tests/chuck_durability_notorch.o chuck_architect_train chuck_architect_future
 	rm -f notorch libnotorch.dylib libnotorch.so libnotorch_harness.a libnotorch_metal.a \
-		$(HARNESS_LIB_OBJ) gguf_add_tokenizer test_qmatmul test_residual test_gemma3 test_olmoe_doe test_smollm_tokenizer \
+		$(HARNESS_LIB_OBJ) gguf_add_tokenizer test_qmatmul test_q4_0x8 test_residual test_gemma3 test_olmoe_doe test_smollm_tokenizer \
 		notorch_test notorch_test_gpu notorch.o gguf.o pen7.o libnotorch.a notorch_cuda.o \
 		infer_janus_nt infer_llama \
 		train_q train_yent train_llama3_bpe train_llama3_char infer_llama3_bpe \

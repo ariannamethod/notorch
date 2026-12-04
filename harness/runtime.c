@@ -55,6 +55,16 @@ int wt_load(wt *w, gguf_file *gf, const char *name) {
     return (w->q || w->f32) ? 1 : 0;
 }
 
+int wt_regroup(wt *w) {
+    if (!w || !w->q || w->own || w->dtype != 2 || !w->use_i8) return 0;
+    uint8_t *r = nt_q4_0_repack8(w->q, w->rows, w->cols);
+    if (!r) return 0;
+    w->q = r;
+    w->own = r;
+    w->dtype = NT_DTYPE_Q4_0X8;
+    return 1;
+}
+
 int wt_expert(wt *dst, const wt *src, int index, int rows_each) {
     if (!src || index < 0 || rows_each <= 0) return 0;
     if ((long)(index + 1) * rows_each > src->rows) return 0;
@@ -62,6 +72,7 @@ int wt_expert(wt *dst, const wt *src, int index, int rows_each) {
         uint64_t row_bytes = gguf_type_size((uint32_t)src->dtype, (uint64_t)src->cols);
         if (!row_bytes) return 0;
         *dst = *src;
+        dst->own  = NULL;                /* the slice borrows; the source frees */
         dst->rows = rows_each;
         dst->q    = src->q + row_bytes * (uint64_t)index * (uint64_t)rows_each;
         return 1;
@@ -72,6 +83,7 @@ int wt_expert(wt *dst, const wt *src, int index, int rows_each) {
      * when this path is taken, so refusing it is refusing the case it exists for. */
     if (src->f32) {
         *dst = *src;
+        dst->own  = NULL;                /* the slice borrows; the source frees */
         dst->rows = rows_each;
         dst->f32  = src->f32 + (long)index * rows_each * src->cols;
         return 1;
@@ -364,4 +376,9 @@ void nt_par_for(nt_par_fn fn, void *ctx, int n_items, int min_items) {
     }
     nt_par_drain(&job);
     for (int t = 0; t < launched; t++) pthread_join(th[t], NULL);
+}
+
+void nt_par_pool(nt_par_fn fn, void *ctx, int n_items) {
+    if (!fn || n_items <= 0) return;
+    if (nt_pool_for(fn, ctx, n_items) != 0) fn(ctx, 0, n_items);
 }
