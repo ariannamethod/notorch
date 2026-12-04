@@ -34,6 +34,146 @@ notorch min 1.000000, max abs difference 7.2e-5; CPU BF16 48.18 s with 2 threads
 with 6), Metal BF16 14.51 s, Metal Q8_0 14.61 s. `llama-embedding` needs `--no-escape` for
 such input: it expands `\n` inside a document and splits it.
 
+## 2026-12-04 — Q4_0 regrouped four rows to a stream for cores with SDOT: the A56 decodes within 7% of llama.cpp
+
+Hand: Defender (Claude, phone-1), branch `claude/a720-q4-regroup`, on top of
+`claude/regroup-followup`. On the A56's Cortex-A720 the row-major Q4_0 kernel pays for every
+(row, block) a horizontal add across the SDOT lanes, a scalar conversion and a scalar fma.
+`nt_q4_0_repack4` regroups a Q4_0 matrix four rows to a stream (`NT_DTYPE_Q4_0X4`, 72 bytes
+per group and block in the eight-byte runs of llama.cpp's `block_q4_0x4`, nibbles XOR 8):
+eight SDOTs against duplicated eight-byte activation runs leave the four rows' sums in the
+lanes of one vector, sixteen times over, and a four-bit fixed-point conversion divides them
+back exactly, so the scales and the float tail are vector work for four rows. Every row's
+fmaf per block in ascending order is the row-major one: the same bits. It exists only on
+builds with SDOT, the eight-row layout only on builds without, and `wt_regroup` takes
+whichever the build has. `tests/test_q4_0x8.c` became `tests/test_q4_0_regroup.c` and holds
+both layouts to the row-major bits — per token, over ragged ranges, batched, threaded, plus a
+12-row shape that only the four-row layout takes. Red controls on the A56: the two halves of
+the lane reduction swapped fail 16 of 18, the ragged-row helper reading the wrong half of a
+row fails 6 of 18.
+
+One A720 core, one 4864x896 matvec (scratch prototype, bits identical): 7.0 → 3.7 cycles per
+(row, block); 151936x896: 6.5 → 3.5. Four A720 cores through `nt_qmatmul_i8`: 4864x896
+0.14 → 0.07 ms, 896x4864 0.15 → 0.09 ms, the 151936x896 head 4.16 → 3.90 ms — the head is
+DRAM bandwidth now, about 19.6 GB/s.
+
+The Harness on the A56, Qwen2.5-0.5B Q4_0, 47-token prompt, 64 tokens at temperature 0,
+`taskset -c 4-7`, each run started only once the BIG and MID zones were at 46 °C or below,
+rotated with llama.cpp `59b7165` (`llama-bench -p 47 -n 64 -t 4`) on the same file:
+
+|           | before          | four-row        | llama.cpp       |
+|-----------|-----------------|-----------------|-----------------|
+| prefill   | 114.0 / 131.2   | 151.3 / 145.2   | 123.55 / 154.57 |
+| decode    | 49.9 / 56.7     | 59.1 / 58.8     | 60.62 / 63.11   |
+
+Text byte-identical (md5 `6ae65491…`). The regrouped copies cost memory while the GGUF stays
+mapped: resident before the first run 0.36 → 0.62 GiB. What is left of decode is the head
+at DRAM speed and three small matvecs per layer for q, k and v, each with its own activation
+quantization and dispatch (qkv 9.3% of a decode at 8 GB/s, against 17.8 for the FFN).
+
+## 2026-12-04 — one regrouped copy of the head; test_qmatvec joins make test
+
+Hand: Defender (Claude, phone-1), branch `claude/regroup-followup`, based on `beb2c78`. The
+Codex review of the regrouping below found that `arch_llama` regrouped `token_embd.weight`
+even when the file carries its own `output.weight`, where nothing reads that copy: the
+embedding rows come from the file through `gguf_dequant_row` and the logits use `out_weight`.
+The embedding table is now regrouped only when it is also the head. Our benchmark file,
+Qwen2.5-0.5B Q4_0 from our quantizer, carries both, so on the UNO Q (static `-march=armv8-a`
+Harness, 47-token prompt, 64 tokens, temperature 0, against a Harness built from `beb2c78`)
+170 → 169 matrices are regrouped and the resident size before the first run is 0.69 → 0.62
+GiB; prefill 34.5/34.8 → 34.6/34.6 t/s, decode 21.0/20.6 → 20.4/20.8 t/s, text byte-identical
+(md5 `6ae65491…`).
+
+The row-major per-token Q4_0 kernel without SDOT is back to its `4d5dd3f` form, without the
+four-block unroll: a 4864×896 `nt_qmatvec_i8` on the UNO Q costs 0.751/0.746 ms with it and
+0.711/0.709 ms without (static `-march=armv8-a`, default threads).
+
+`tests/test_qmatvec.c` is in `make test` now. It is the only gate that holds the int8 kernels
+to the exact f32 dequant; `test_qmatmul` compares batched against per-token, so a helper both
+share can break under it unseen. Red control without dotprod: one multiply-accumulate dropped
+from `nt_mla32_narrow` leaves `test_qmatmul` at 46/46, while `test_qmatvec` reports
+`i8Q4_0 rel 0.4 FAIL` and exits 1.
+
+## 2026-12-04 — Q4_0 regrouped eight rows to a stream: the UNO Q decodes at llama.cpp's speed
+
+Hand: Defender (Claude, phone-1), branch `claude/armv8-q4-regroup`, based on `4d5dd3f`.
+A kernel benchmark on the UNO Q's Cortex-A53 put the row-major Q4_0 kernel at about 41
+cycles per (row, block) on one core, the same whether the weights came from memory or from
+L2, and the four threads scaled linearly (0.89 → 3.45 GB/s): the cost was instructions, not
+bandwidth. `nt_q4_0_repack8` now regroups a Q4_0 matrix eight rows to a stream
+(`NT_DTYPE_Q4_0X8`, 144 bytes per group and block: eight f16 scales, then each row's nibbles
+XOR 0x88, so two shifts sign-extend them), and the int8 entry points read that layout with
+one activation load serving eight rows, one multiply-accumulate chain per row, and the
+scales, the horizontal sums and the float tail as vector work shared by four rows. Stored
+together the eight rows stay one sequential stream; read from eight row-major places they
+would be eight, which is why four rows at a time without the regrouping measured slower.
+The integers and every row's fmaf per block in ascending order are the row-major ones, so
+the results are the same bits — `tests/test_q4_0x8.c` holds the regrouped matrix to the
+row-major one per token, over ragged row ranges, batched, and threaded. The layout exists
+only on AArch64 builds without SDOT; elsewhere the repack returns NULL and the test says so.
+
+Three things made the difference, each measured in the Harness on the UNO Q (static
+`-march=armv8-a`, Qwen2.5-0.5B Q4_0, 47-token prompt, 64 tokens, temperature 0). Regrouping
+alone moved decode 9.9 → 10.2-10.5 t/s, because the fan-outs cut rows in chunks of 14 for a
+896-row matrix and most rows fell on the one-row path at the group edges; cutting whole
+groups (`nt_q4_0x8_groups_i8`, `..._i8n`) made it 13.0-13.2. gcc kept the eight rows' vectors
+in memory instead of registers — eight multiply-accumulates in the whole batched function,
+not thirty-two — and `GCC unroll 8` on the three row loops took the batched kernel from 23.8
+to 14.2 cycles per (row, block, activation) and decode the rest of the way. Beside the
+matvecs, a decode token's attention heads and its SiLU ran on one core: 6.2 and 4.7 ms of a
+75 ms token. `nt_pool_for` runs such work on the matvec pool's persistent workers, and
+arch_llama hands both to it through `nt_par_pool` (attention 197 → 74 ms, SiLU 150 → 45 ms
+over 32 tokens); the arithmetic per head and per element is unchanged.
+
+Result, two runs each: prefill 23.2/23.6 → 34.7/34.7 t/s and decode 14.3/15.4 → 20.7/20.6
+t/s against the previous step, and against `4d5dd3f` prefill 19.3/19.8 → 34.7 and decode
+9.8 → 20.6-20.7, with the generated text byte-identical throughout (md5 `6ae65491…`).
+llama.cpp `59b7165` on the same board and file gives 54.0 prefill and 20.25 decode. Memory
+for the weights doubles while the GGUF stays mapped (resident 0.36 → 0.69 GiB here).
+`test_q4_0x8` passes 15/15 under gcc and under Termux clang without dotprod; with dotprod it
+reports that the build has no regrouped kernel. Red controls: the scales of rows 4-7 read as
+those of rows 0-3 fail 8 of 15, the last multiply-accumulate dropped fails 15 of 15.
+The A56 builds with dotprod and keeps row-major Q4_0; its decode, which now also hands attention
+and SiLU to the pool, measured 50.0/52.2 → 54.8/53.6 t/s for Q4_0 and 38.0/38.2 → 39.6/39.7
+for Q4_K_M on the four Cortex-A720 cores, same text. The full `make -k test ARM_SIMD=0` in
+the Ubuntu chroot returns 0 in 7m32s.
+
+## 2026-12-04 — Q4_0 sums its products in int16 lanes on cores without SDOT
+
+Hand: Defender (Claude, phone-1), branch `claude/armv8-int16-dot`, based on `a3f6bef`.
+On ARMv8.0 cores the Q4_0 kernels ran two SDOT emulations per block, twelve instructions for
+thirty-two products. `nt_dot32_narrow` is now the one place a Q4_0 block's integer dot is
+spelled: two `vdotq_s32` where the core has SDOT, and otherwise `nt_mla32_narrow` — two
+`vmull_s8` and two `vmlal_s8` in two independent chains, leaving eight int16 lanes of four
+products each — summed by one `vaddlvq_s16`, the way llama.cpp's kernels for these cores
+accumulate (#32142). With |w| <= 31 a product is at most 3968, a lane holds 15872 and two
+lanes added pairwise 31744, inside int16. The batched kernel takes four activations per step
+on these cores, so one pairwise reduction gives four block sums and the float tail runs as
+one vector. The integers are the ones SDOT produced and the float tail is the same
+d_w * d_a * s per (row, activation), so no bit moves. Four rows per step in the per-token
+kernel, one activation load serving all four, measured slower (decode 9.0 → 7.6 t/s) and is
+not in: rows are contiguous, one row is one sequential stream and four rows are four;
+llama.cpp repacks four rows into one stream before it reads them together.
+
+Proof. On the Arduino UNO Q (QRB2210, four Cortex-A53, Debian 13), the static
+`-march=armv8-a` Harness, Qwen2.5-0.5B Q4_0, a 47-token prompt and 64 tokens at temperature 0,
+two runs each: prefill 12.9 → 19.3 and 19.8 t/s, decode 9.0 and 9.1 → 9.8 t/s, and the
+generated text is byte-identical before and after (md5 `6ae65491…`). `test_qmatmul` passes
+46/46 under gcc with and without dotprod and under Termux clang with and without it. Since the
+per-token and batched kernels now share the helper, `test_qmatmul` alone cannot see a fault in
+it: dropping one of its four multiply-accumulate steps leaves it at 46/46.
+`tests/test_qmatvec.c`, which compares against the dequant oracle and is built by hand, does
+see it: `i8Q4_0` rel 0.4 FAIL, against 0.0032 PASS with the helper intact. With dotprod the two
+Q4_0 kernels compile to the instructions they had before, two registers swapped. The full
+`make -k test ARM_SIMD=0` in the Ubuntu chroot returns 0 in 7m46s.
+
+Where this leaves notorch against llama.cpp (`59b7165`, the same files, four threads,
+`llama-bench -p 47 -n 64`; notorch as above), prefill/decode in t/s. On the UNO Q, Q4_0
+llama.cpp 54.0/20.25 against notorch 19.8/9.8, and Q4_K_M 16.3/10.89 against 11.2/7.2, which
+this entry does not touch. On the A56's four Cortex-A720 cores (`taskset -c 4-7`), native
+builds, Q4_0 163.2/63.46 against 125.8/54.0, and Q4_K_M 73.67/40.54 against 109.3/39.0. The
+rest of the Q4_0 gap is llama.cpp's repack, four rows interleaved into one stream.
+
 ## 2026-12-01 — The int8 kernels run on ARMv8.0 cores without SDOT
 
 Hand: Defender (Claude, phone-1), branch `claude/armv8-neon-nodot`, based on `f60b1a5`.

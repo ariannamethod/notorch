@@ -673,6 +673,30 @@ int nt_qmatvec_i8_gather(float *out, const uint8_t *const *slices, int n_slices,
 int nt_qmatvec_i8(float *out, const uint8_t *Wq, int dtype,
                   const float *x, int m, int k);
 
+/* Q4_0 regrouped eight rows to a stream, for cores without SDOT (Cortex-A53). Pass the
+ * result to nt_qmatvec_i8, nt_qmatvec_i8_rows or nt_qmatmul_i8 with NT_DTYPE_Q4_0X8 and
+ * the original rows and cols; the results are those of the row-major Q4_0 bit for bit.
+ * Returns a malloc'd copy the caller frees, or NULL when rows % 8 or cols % 32 is not zero
+ * or the build has no kernel for the layout — keep the row-major matrix then. Not a GGUF
+ * type: the number lies outside GGUF's range on purpose. */
+#define NT_DTYPE_Q4_0X8 1002
+uint8_t *nt_q4_0_repack8(const uint8_t *W, int rows, int cols);
+
+/* Q4_0 regrouped four rows to a stream, for cores with SDOT (Cortex-A720 and the like): the
+ * same contract with NT_DTYPE_Q4_0X4, NULL when rows % 4 or cols % 32 is not zero or the build
+ * has no kernel for the layout. A build has at most one of the two layouts. */
+#define NT_DTYPE_Q4_0X4 1003
+uint8_t *nt_q4_0_repack4(const uint8_t *W, int rows, int cols);
+
+/* Run fn(ctx, i0, i1) over [0, n_items) on the packed matvec's persistent workers, the
+ * calling thread taking part, items handed out in chunks as the matvec hands out rows. For
+ * the small elementwise and per-head work between matvecs, where creating threads per call
+ * costs more than the work does. fn must not call a packed matvec: one dispatch is in flight
+ * at a time and a nested one would wait for itself. Returns -1 and runs nothing when the
+ * pool is off, the plan has one thread or the build is OpenMP; the caller then runs fn. */
+typedef void (*nt_pool_fn)(void *ctx, int i0, int i1);
+int nt_pool_for(nt_pool_fn fn, void *ctx, int n_items);
+
 // Quantize one row of f32 weights into a packed block format, in place of the whole
 // tensor. dtype is the GGUF type code: Q4_0 (2), Q5_0 (6), Q8_0 (8). k must be a multiple
 // of 32. dst needs the packed size for k elements — 18, 22 and 34 bytes per 32 values

@@ -136,10 +136,23 @@ static void *llama_load(gguf_file *gf, nt_dims *dims) {
      * the difference between a refused load and a refused load that took the
      * machine down with it. */
     if (missing) { llama_free(m); return NULL; }
+    /* Every 2-D weight here is read through qmv / qmm alone — the embedding rows come from
+     * the file through gguf_dequant_row — so each may be regrouped where the build has the
+     * kernel. Nothing changes in the results; the head and the matmuls get cheaper. The
+     * embedding table is regrouped only when it is also the head: with a separate
+     * output.weight nothing reads it through qmv, and its copy would be memory for nothing. */
+    int regrouped = wt_regroup(m->has_output_weight ? &m->out_weight : &m->tok_emb);
+    for (int l = 0; l < nl; l++)
+        regrouped += wt_regroup(&m->layers[l].wq) + wt_regroup(&m->layers[l].wk) +
+                     wt_regroup(&m->layers[l].wv) + wt_regroup(&m->layers[l].wo) +
+                     wt_regroup(&m->layers[l].wgate) + wt_regroup(&m->layers[l].wup) +
+                     wt_regroup(&m->layers[l].wdown);
     if (m->layers[0].q_bias) fprintf(stderr, "  (has attention bias — qwen-style)\n");
     if (!m->has_output_weight) fprintf(stderr, "  (tied embeddings)\n");
-    fprintf(stderr, "  rope: %s | weights: packed%s\n", m->rope_neox ? "neox" : "norm",
+    fprintf(stderr, "  rope: %s | weights: packed%s", m->rope_neox ? "neox" : "norm",
             m->tok_emb.use_i8 ? " (int8 dot)" : "");
+    if (regrouped) fprintf(stderr, ", %d Q4_0 regrouped for the int8 kernels", regrouped);
+    fprintf(stderr, "\n");
 
     dims->n_layers = m->n_layers;
     dims->kv_dim = m->kv_dim;
@@ -152,7 +165,11 @@ static void llama_free(void *model) {
     llama_model *m = (llama_model*)model;
     if (!m) return;
     free(m->tok_emb.f32); free(m->out_norm); free(m->out_weight.f32);
+    free(m->tok_emb.own); free(m->out_weight.own);
     for (int l = 0; l < m->n_layers; l++) {
+        free(m->layers[l].wq.own); free(m->layers[l].wk.own);
+        free(m->layers[l].wv.own); free(m->layers[l].wo.own);
+        free(m->layers[l].wgate.own); free(m->layers[l].wup.own); free(m->layers[l].wdown.own);
         free(m->layers[l].attn_norm);
         free(m->layers[l].wq.f32); free(m->layers[l].wk.f32);
         free(m->layers[l].wv.f32); free(m->layers[l].wo.f32);
@@ -223,6 +240,15 @@ typedef struct { float *gate; const float *up; int ffn; } silu_ctx;
 static void silu_tokens(void *vctx, int j0, int j1) {
     const silu_ctx *c = (const silu_ctx *)vctx;
     for (long i = (long)j0 * c->ffn; i < (long)j1 * c->ffn; i++) {
+        float g = c->gate[i];
+        c->gate[i] = (g / (1.0f + expf(-g))) * c->up[i];
+    }
+}
+
+/* The same by element, for nt_par_pool: [i0, i1) indexes the whole [n, FFN] block. */
+static void silu_elems(void *vctx, int i0, int i1) {
+    const silu_ctx *c = (const silu_ctx *)vctx;
+    for (long i = i0; i < i1; i++) {
         float g = c->gate[i];
         c->gate[i] = (g / (1.0f + expf(-g))) * c->up[i];
     }
@@ -370,7 +396,10 @@ static int llama_rows(llama_model *m, int n, const int *tokens, kv_cache *const 
              * for a block of consecutive positions n * (last + 1) is the old n * (pos0 + n). */
             long work = (long)n * (long)(last + 1) * (long)HD;
             if (work >= 65536) nt_par_for(attn_heads, &ac, H, 2);
-            else               attn_heads(&ac, 0, H);
+            /* That cost was creating the threads. notorch's matvec workers are already
+             * awake between the matvecs, and on the UNO Q one token's heads on one core
+             * took 6.2 ms of a 75 ms token at a 47-token prompt. */
+            else               nt_par_pool(attn_heads, &ac, H);
         }
         pf_add(PF_ATTN, pft);
 
@@ -398,7 +427,9 @@ static int llama_rows(llama_model *m, int n, const int *tokens, kv_cache *const 
         {
             silu_ctx sc = { ffn_gate, ffn_up, FFN };
             if ((long)n * FFN >= 65536) nt_par_for(silu_tokens, &sc, n, 2);
-            else                        silu_tokens(&sc, 0, n);
+            /* One token's row alone is FFN expf calls — 4.7 ms a token on the UNO Q's A53s
+             * for Qwen2.5-0.5B, run on one core. The persistent workers take it by element. */
+            else                        nt_par_pool(silu_elems, &sc, n * FFN);
         }
         pf_add(PF_SILU, pft);
         pft = pf_mark();
