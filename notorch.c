@@ -39,6 +39,32 @@ static inline int32x4_t nt_sdot(int32x4_t acc, int8x16_t a, int8x16_t b) {
     return vaddq_s32(acc, vpaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi)));
 }
 #endif
+/* nt_dot32_narrow: the exact integer dot of 32 narrow weights, |w| <= 31 (lo holds elements
+ * 0..15, hi 16..31), with 32 int8 activations — a Q4_0 block, for one. With SDOT that is two
+ * instructions. Without it two SDOT emulations cost twelve, so here the products accumulate
+ * in int16 lanes instead, as llama.cpp's kernels for these cores do (#32142):
+ * nt_mla32_narrow leaves eight int16 lanes of four products each. A product is at most
+ * 31 * 128 = 3968 in magnitude, so a lane holds 15872 and two lanes added pairwise 31744,
+ * still inside int16. The integer is the same either way, so the kernels keep their bits. */
+#if !defined(__ARM_FEATURE_DOTPROD)
+static inline int16x8_t nt_mla32_narrow(int8x16_t lo, int8x16_t hi, const int8_t *qa) {
+    const int8x16_t a0 = vld1q_s8(qa), a1 = vld1q_s8(qa + 16);
+    /* two independent chains, so the in-order A53 is not waiting on one */
+    int16x8_t p0 = vmull_s8(vget_low_s8(lo), vget_low_s8(a0));
+    int16x8_t p1 = vmull_high_s8(lo, a0);
+    p0 = vmlal_s8(p0, vget_low_s8(hi), vget_low_s8(a1));
+    p1 = vmlal_high_s8(p1, hi, a1);
+    return vaddq_s16(p0, p1);
+}
+#endif
+static inline int32_t nt_dot32_narrow(int8x16_t lo, int8x16_t hi, const int8_t *qa) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    const int8x16_t a0 = vld1q_s8(qa), a1 = vld1q_s8(qa + 16);
+    return vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, a0), hi, a1));
+#else
+    return vaddlvq_s16(nt_mla32_narrow(lo, hi, qa));
+#endif
+}
 #define NT_HAS_SDOT_PATH 1
 #endif
 #if defined(__linux__)
@@ -7355,12 +7381,7 @@ static void nt_q4_0_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
             uint8x16_t packed = vld1q_u8(blk + 2);                        // 16 nibble-bytes
             int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask0f)), eight);  // elems 0..15
             int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), eight);     // elems 16..31
-            int8x16_t qlo = vld1q_s8(qab);                                // qa[0..15]
-            int8x16_t qhi = vld1q_s8(qab + 16);                           // qa[16..31]
-            int32x4_t s4 = vdupq_n_s32(0);
-            s4 = nt_sdot(s4, lo, qlo);                                  // 16 int8-MAC
-            s4 = nt_sdot(s4, hi, qhi);                                  // 16 int8-MAC
-            acc += d_w * da[b] * (float)vaddvq_s32(s4);                   // horizontal sum
+            acc += d_w * da[b] * (float)nt_dot32_narrow(lo, hi, qab);     // 32 int8-MAC
         }
         out[row] = acc;
     }
@@ -8604,12 +8625,30 @@ static void nt_q4_0_sdot_range(float *out, int m, const uint8_t *W, const int8_t
             uint8x16_t packed = vld1q_u8(blk + 2);
             int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, mask0f)), eight);
             int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), eight);
-            for (int j = 0; j < jn; j++) {
+            int j = 0;
+#if !defined(__ARM_FEATURE_DOTPROD)
+            /* Four activations per step: one pairwise reduction yields their four block sums,
+             * where four horizontal sums stood, and the float tail runs in one vector. Same
+             * integers, same d_w * d_a * s per (row, activation) — d_a * d_w is the same
+             * product — so the bits match the per-token kernel. */
+            for (; j + 4 <= jn; j += 4) {
                 const int8_t *qab = qa + (long)(j0 + j) * k + (long)b * 32;
-                int32x4_t s4 = vdupq_n_s32(0);
-                s4 = nt_sdot(s4, lo, vld1q_s8(qab));
-                s4 = nt_sdot(s4, hi, vld1q_s8(qab + 16));
-                acc[j] += d_w * da[(long)(j0 + j) * nb + b] * (float)vaddvq_s32(s4);
+                int16x8_t s0 = nt_mla32_narrow(lo, hi, qab);
+                int16x8_t s1 = nt_mla32_narrow(lo, hi, qab + k);
+                int16x8_t s2 = nt_mla32_narrow(lo, hi, qab + 2 * (long)k);
+                int16x8_t s3 = nt_mla32_narrow(lo, hi, qab + 3 * (long)k);
+                int32x4_t s = vpaddq_s32(vpaddlq_s16(vpaddq_s16(s0, s1)),
+                                         vpaddlq_s16(vpaddq_s16(s2, s3)));
+                const float *dab = da + (long)(j0 + j) * nb + b;
+                float dav[4] = { dab[0], dab[nb], dab[2 * nb], dab[3 * nb] };
+                float32x4_t a = vld1q_f32(acc + j);
+                a = vfmaq_f32(a, vmulq_n_f32(vld1q_f32(dav), d_w), vcvtq_f32_s32(s));
+                vst1q_f32(acc + j, a);
+            }
+#endif
+            for (; j < jn; j++) {
+                const int8_t *qab = qa + (long)(j0 + j) * k + (long)b * 32;
+                acc[j] += d_w * da[(long)(j0 + j) * nb + b] * (float)nt_dot32_narrow(lo, hi, qab);
             }
         }
         for (int j = 0; j < jn; j++) out[(long)(j0 + j) * m + row] = acc[j];
