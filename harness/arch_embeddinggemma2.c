@@ -5,6 +5,9 @@
  * cache is used. A full sequence is one call, including both sides of the
  * symmetric sliding window. */
 #include "harness/arch.h"
+#ifdef ACCELERATE
+#include <Accelerate/Accelerate.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -142,18 +145,41 @@ static void norms(float *y,const float *x,const float *w,int rows,int width,floa
 static float gelu(float x) {
     return 0.5f*x*(1.0f+tanhf(0.7978845608028654f*(x+0.044715f*x*x*x)));
 }
+/* g = gelu(g) * u over n values. With Accelerate the tanh runs through vForce in chunks;
+ * elsewhere it is the scalar tanhf above. */
+static void gelu_mul(float *g,const float *u,size_t n) {
+#ifdef ACCELERATE
+    float t[4096];
+    for(size_t i0=0;i0<n;i0+=4096) {
+        int c=(int)(n-i0<4096?n-i0:4096);
+        for(int i=0;i<c;i++){float x=g[i0+i];t[i]=0.7978845608028654f*(x+0.044715f*x*x*x);}
+        vvtanhf(t,t,&c);
+        for(int i=0;i<c;i++)g[i0+i]=0.5f*g[i0+i]*(1.0f+t[i])*u[i0+i];
+    }
+#else
+    for(size_t i=0;i<n;i++)g[i]=gelu(g[i])*u[i];
+#endif
+}
 static int finite_rows(const float *x,size_t n) {for(size_t i=0;i<n;i++)if(!isfinite(x[i]))return 0;return 1;}
 static int observe(nt_encode_fn cb,void *user,nt_encode_site site,int l,int n,int width,float *x) {
     if(cb){int rc=cb(user,site,l,n,width,x);if(rc)return rc;}
     return finite_rows(x,(size_t)n*width)?NT_OK:NT_E_STATE;
 }
-static void rotate(float *x,int pos,int hd,float base) {
+/* NEOX RoPE: cos/sin per (token, pair) once per layer geometry, shared by every head. */
+static void rope_table(float *cs,float *sn,int n,int hd,float base) {
     for(int i=0;i<hd/2;i++) {
         float inv=1.0f/powf(base,(float)(2*i)/(float)hd);
-        float f=(float)pos*inv,c=cosf(f),s=sinf(f),a=x[i],b=x[i+hd/2];
-        x[i]=a*c-b*s;x[i+hd/2]=b*c+a*s;
+        for(int t=0;t<n;t++){float f=(float)t*inv;cs[(size_t)t*(hd/2)+i]=cosf(f);sn[(size_t)t*(hd/2)+i]=sinf(f);}
     }
 }
+static void rotate(float *x,const float *c,const float *s,int hd) {
+    for(int i=0;i<hd/2;i++){float a=x[i],b=x[i+hd/2];x[i]=a*c[i]-b*s[i];x[i+hd/2]=b*c[i]+a*s[i];}
+}
+/* Rows [n][width] -> contiguous [n][hd] slice at column off, and back. */
+static void gather(float *dst,const float *src,int n,int width,int off,int hd) {
+    for(int t=0;t<n;t++)memcpy(dst+(size_t)t*hd,src+(size_t)t*width+off,(size_t)hd*sizeof(float));
+}
+#define EG2_QBLOCK 128 /* query rows per score block: the score buffer is QBLOCK x n, never n x n */
 
 static int eg2_encode(void *ptr,const int *ids,const unsigned char *mask,int n,
                       float *pooled,float *output,nt_encode_fn cb,void *user) {
@@ -168,16 +194,20 @@ static int eg2_encode(void *ptr,const int *ids,const unsigned char *mask,int n,
     }
     if(!count)return NT_E_ARG;
     int E=m->dims.width,L=m->dims.n_layers,P=m->ple_width,O=m->dims.output_dim;
-    int maxq=0,maxk=0;for(int l=0;l<L;l++) {
+    int maxq=0,maxk=0,maxhd=0;for(int l=0;l<L;l++) {
         int q=m->heads*m->layers[l].hd,k=m->layers[l].kv_heads*m->layers[l].hd;
         if(q>maxq)maxq=q;
         if(k>maxk)maxk=k;
+        if(m->layers[l].hd>maxhd)maxhd=m->layers[l].hd;
     }
     float *x=NULL,*ple=NULL,*a=NULL,*b=NULL,*q=NULL,*k=NULL,*v=NULL,*attn=NULL,*g=NULL,*u=NULL,*pg=NULL,*proj=NULL,*scores=NULL,*pool=NULL,*normalized=NULL;
+    float *qb=NULL,*kb=NULL,*vb=NULL,*ob=NULL,*cs=NULL,*sn=NULL;
     int rc=NT_E_MEMORY;
     #define A(p,w) do{p=malloc((size_t)n*(w)*sizeof(float));if(!p)goto done;}while(0)
     A(x,E);A(ple,L*P);A(a,E);A(b,E);A(q,maxq);A(k,maxk);A(v,maxk);A(attn,maxq);
-    A(g,m->ffn);A(u,m->ffn);A(pg,P);A(proj,O);A(scores,1);
+    A(g,m->ffn);A(u,m->ffn);A(pg,P);A(proj,O);A(scores,EG2_QBLOCK);
+    A(qb,maxhd);A(kb,maxhd);A(vb,maxhd);A(ob,maxhd);A(cs,maxhd/2);A(sn,maxhd/2);
+    int rope_hd=0;float rope_base=0;
     pool=calloc((size_t)O,sizeof(float));normalized=malloc((size_t)O*sizeof(float));
     if(!pool || !normalized)goto done;
     #undef A
@@ -198,26 +228,38 @@ static int eg2_encode(void *ptr,const int *ids,const unsigned char *mask,int n,
         norms(q,q,ly->q_norm,n*m->heads,hd,m->eps);
         norms(k,k,ly->k_norm,n*ly->kv_heads,hd,m->eps);
         norms(v,v,NULL,n*ly->kv_heads,hd,m->eps);
+        if(hd!=rope_hd || ly->rope_base!=rope_base){rope_table(cs,sn,n,hd,ly->rope_base);rope_hd=hd;rope_base=ly->rope_base;}
         for(int t=0;t<n;t++) {
-            for(int h=0;h<m->heads;h++)rotate(q+(size_t)t*Q+h*hd,t,hd,ly->rope_base);
-            for(int h=0;h<ly->kv_heads;h++)rotate(k+(size_t)t*K+h*hd,t,hd,ly->rope_base);
+            const float *c=cs+(size_t)t*(hd/2),*s=sn+(size_t)t*(hd/2);
+            for(int h=0;h<m->heads;h++)rotate(q+(size_t)t*Q+h*hd,c,s,hd);
+            for(int h=0;h<ly->kv_heads;h++)rotate(k+(size_t)t*K+h*hd,c,s,hd);
         }
-        for(int t=0;t<n;t++)for(int h=0;h<m->heads;h++) {
-            int kh=h/(m->heads/ly->kv_heads),lo=0,hi=n;
-            if(ly->window){lo=t-ly->window;if(lo<0)lo=0;hi=t+ly->window+1;if(hi>n)hi=n;}
-            float max=-INFINITY;
-            for(int j=lo;j<hi;j++) {
-                float sum=0;
-                if(!mask || mask[j])for(int z=0;z<hd;z++)sum+=q[(size_t)t*Q+(size_t)h*hd+z]*k[(size_t)j*K+(size_t)kh*hd+z];
-                else sum=-INFINITY;
-                scores[j]=sum;if(sum>max)max=sum;
-            }
-            float total=0;
-            for(int j=lo;j<hi;j++){scores[j]=isfinite(scores[j])?expf(scores[j]-max):0;total+=scores[j];}
-            float *row=attn+(size_t)t*Q+h*hd;memset(row,0,(size_t)hd*sizeof(float));
-            if(total>0)for(int j=lo;j<hi;j++) {
-                float p=scores[j]/total;
-                for(int z=0;z<hd;z++)row[z]+=p*v[(size_t)j*K+(size_t)kh*hd+z];
+        /* Per head: scores = Q K^T and out = P V through the BLAS backend, in blocks of query rows.
+         * Keys outside a row's window or masked out are -inf before the softmax, as in the per-row form. */
+        int group=m->heads/ly->kv_heads;
+        for(int kh=0;kh<ly->kv_heads;kh++) {
+            gather(kb,k,n,K,kh*hd,hd);gather(vb,v,n,K,kh*hd,hd);
+            for(int h=kh*group;h<(kh+1)*group;h++) {
+                gather(qb,q,n,Q,h*hd,hd);
+                for(int t0=0;t0<n;t0+=EG2_QBLOCK) {
+                    int t1=t0+EG2_QBLOCK<n?t0+EG2_QBLOCK:n,lo=0,hi=n;
+                    if(ly->window){lo=t0-ly->window;if(lo<0)lo=0;hi=t1-1+ly->window+1;if(hi>n)hi=n;}
+                    int S=hi-lo;
+                    nt_blas_mmT(scores,qb+(size_t)t0*hd,kb+(size_t)lo*hd,t1-t0,hd,S);
+                    for(int t=t0;t<t1;t++) {
+                        float *r=scores+(size_t)(t-t0)*S,max=-INFINITY,total=0;
+                        int from=lo,to=hi;
+                        if(ly->window){from=t-ly->window;if(from<lo)from=lo;to=t+ly->window+1;if(to>hi)to=hi;}
+                        for(int j=lo;j<hi;j++) {
+                            if(j<from || j>=to || (mask && !mask[j]))r[j-lo]=-INFINITY;
+                            else if(r[j-lo]>max)max=r[j-lo];
+                        }
+                        for(int j=0;j<S;j++){r[j]=isfinite(r[j])?expf(r[j]-max):0;total+=r[j];}
+                        for(int j=0;j<S;j++)r[j]=total>0?r[j]/total:0;
+                    }
+                    nt_blas_mm(ob,scores,vb+(size_t)lo*hd,t1-t0,S,hd);
+                    for(int t=t0;t<t1;t++)memcpy(attn+(size_t)t*Q+(size_t)h*hd,ob+(size_t)(t-t0)*hd,(size_t)hd*sizeof(float));
+                }
             }
         }
         mm(b,&ly->o,attn,n);norms(b,b,ly->post_attn,n,E,m->eps);
@@ -225,12 +267,12 @@ static int eg2_encode(void *ptr,const int *ids,const unsigned char *mask,int n,
         OBS(NT_ENCODE_POST_ATTENTION,l,E,x);
         norms(a,x,ly->ffn_norm,n,E,m->eps);
         mm(g,&ly->gate,a,n);mm(u,&ly->up,a,n);
-        for(size_t i=0;i<(size_t)n*m->ffn;i++)g[i]=gelu(g[i])*u[i];
+        gelu_mul(g,u,(size_t)n*m->ffn);
         mm(b,&ly->down,g,n);norms(b,b,ly->post_ffn,n,E,m->eps);
         for(size_t i=0;i<(size_t)n*E;i++)x[i]+=b[i];
         OBS(NT_ENCODE_POST_FFN,l,E,x);
         mm(pg,&ly->ple_gate,x,n);
-        for(int t=0;t<n;t++)for(int j=0;j<P;j++)pg[(size_t)t*P+j]=gelu(pg[(size_t)t*P+j])*ple[((size_t)t*L+l)*P+j];
+        for(int t=0;t<n;t++)gelu_mul(pg+(size_t)t*P,ple+((size_t)t*L+l)*P,(size_t)P);
         mm(b,&ly->ple_out,pg,n);norms(b,b,ly->ple_norm,n,E,m->eps);
         for(size_t i=0;i<(size_t)n*E;i++)x[i]=(x[i]+b[i])*ly->scalar;
         OBS(NT_ENCODE_BLOCK,l,E,x);
@@ -246,6 +288,7 @@ static int eg2_encode(void *ptr,const int *ids,const unsigned char *mask,int n,
     memcpy(output,normalized,(size_t)O*sizeof(float));rc=NT_OK;
 done:
     free(x);free(ple);free(a);free(b);free(q);free(k);free(v);free(attn);free(g);free(u);free(pg);free(proj);free(scores);free(pool);free(normalized);
+    free(qb);free(kb);free(vb);free(ob);free(cs);free(sn);
     return rc;
     #undef OBS
 }
