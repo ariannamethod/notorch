@@ -11,6 +11,42 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-04 — Q4_0 sums its products in int16 lanes on cores without SDOT
+
+Hand: Defender (Claude, phone-1), branch `claude/armv8-int16-dot`, based on `a3f6bef`.
+On ARMv8.0 cores the Q4_0 kernels ran two SDOT emulations per block, twelve instructions for
+thirty-two products. `nt_dot32_narrow` is now the one place a Q4_0 block's integer dot is
+spelled: two `vdotq_s32` where the core has SDOT, and otherwise `nt_mla32_narrow` — two
+`vmull_s8` and two `vmlal_s8` in two independent chains, leaving eight int16 lanes of four
+products each — summed by one `vaddlvq_s16`, the way llama.cpp's kernels for these cores
+accumulate (#32142). With |w| <= 31 a product is at most 3968, a lane holds 15872 and two
+lanes added pairwise 31744, inside int16. The batched kernel takes four activations per step
+on these cores, so one pairwise reduction gives four block sums and the float tail runs as
+one vector. The integers are the ones SDOT produced and the float tail is the same
+d_w * d_a * s per (row, activation), so no bit moves. Four rows per step in the per-token
+kernel, one activation load serving all four, measured slower (decode 9.0 → 7.6 t/s) and is
+not in: rows are contiguous, one row is one sequential stream and four rows are four;
+llama.cpp repacks four rows into one stream before it reads them together.
+
+Proof. On the Arduino UNO Q (QRB2210, four Cortex-A53, Debian 13), the static
+`-march=armv8-a` Harness, Qwen2.5-0.5B Q4_0, a 47-token prompt and 64 tokens at temperature 0,
+two runs each: prefill 12.9 → 19.3 and 19.8 t/s, decode 9.0 and 9.1 → 9.8 t/s, and the
+generated text is byte-identical before and after (md5 `6ae65491…`). `test_qmatmul` passes
+46/46 under gcc with and without dotprod and under Termux clang with and without it. Since the
+per-token and batched kernels now share the helper, `test_qmatmul` alone cannot see a fault in
+it: dropping one of its four multiply-accumulate steps leaves it at 46/46.
+`tests/test_qmatvec.c`, which compares against the dequant oracle and is built by hand, does
+see it: `i8Q4_0` rel 0.4 FAIL, against 0.0032 PASS with the helper intact. With dotprod the two
+Q4_0 kernels compile to the instructions they had before, two registers swapped. The full
+`make -k test ARM_SIMD=0` in the Ubuntu chroot returns 0 in 7m46s.
+
+Where this leaves notorch against llama.cpp (`59b7165`, the same files, four threads,
+`llama-bench -p 47 -n 64`; notorch as above), prefill/decode in t/s. On the UNO Q, Q4_0
+llama.cpp 54.0/20.25 against notorch 19.8/9.8, and Q4_K_M 16.3/10.89 against 11.2/7.2, which
+this entry does not touch. On the A56's four Cortex-A720 cores (`taskset -c 4-7`), native
+builds, Q4_0 163.2/63.46 against 125.8/54.0, and Q4_K_M 73.67/40.54 against 109.3/39.0. The
+rest of the Q4_0 gap is llama.cpp's repack, four rows interleaved into one stream.
+
 ## 2026-12-01 — The int8 kernels run on ARMv8.0 cores without SDOT
 
 Hand: Defender (Claude, phone-1), branch `claude/armv8-neon-nodot`, based on `f60b1a5`.
