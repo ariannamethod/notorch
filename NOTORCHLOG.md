@@ -11,6 +11,29 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-04 — one regrouped copy of the head; test_qmatvec joins make test
+
+Hand: Defender (Claude, phone-1), branch `claude/regroup-followup`, based on `beb2c78`. The
+Codex review of the regrouping below found that `arch_llama` regrouped `token_embd.weight`
+even when the file carries its own `output.weight`, where nothing reads that copy: the
+embedding rows come from the file through `gguf_dequant_row` and the logits use `out_weight`.
+The embedding table is now regrouped only when it is also the head. Our benchmark file,
+Qwen2.5-0.5B Q4_0 from our quantizer, carries both, so on the UNO Q (static `-march=armv8-a`
+Harness, 47-token prompt, 64 tokens, temperature 0, against a Harness built from `beb2c78`)
+170 → 169 matrices are regrouped and the resident size before the first run is 0.69 → 0.62
+GiB; prefill 34.5/34.8 → 34.6/34.6 t/s, decode 21.0/20.6 → 20.4/20.8 t/s, text byte-identical
+(md5 `6ae65491…`).
+
+The row-major per-token Q4_0 kernel without SDOT is back to its `4d5dd3f` form, without the
+four-block unroll: a 4864×896 `nt_qmatvec_i8` on the UNO Q costs 0.751/0.746 ms with it and
+0.711/0.709 ms without (static `-march=armv8-a`, default threads).
+
+`tests/test_qmatvec.c` is in `make test` now. It is the only gate that holds the int8 kernels
+to the exact f32 dequant; `test_qmatmul` compares batched against per-token, so a helper both
+share can break under it unseen. Red control without dotprod: one multiply-accumulate dropped
+from `nt_mla32_narrow` leaves `test_qmatmul` at 46/46, while `test_qmatvec` reports
+`i8Q4_0 rel 0.4 FAIL` and exits 1.
+
 ## 2026-12-04 — Q4_0 regrouped eight rows to a stream: the UNO Q decodes at llama.cpp's speed
 
 Hand: Defender (Claude, phone-1), branch `claude/armv8-q4-regroup`, based on `4d5dd3f`.
