@@ -682,6 +682,12 @@ int nt_qmatvec_i8(float *out, const uint8_t *Wq, int dtype,
 #define NT_DTYPE_Q4_0X8 1002
 uint8_t *nt_q4_0_repack8(const uint8_t *W, int rows, int cols);
 
+/* Q4_0 regrouped four rows to a stream, for cores with SDOT (Cortex-A720 and the like): the
+ * same contract with NT_DTYPE_Q4_0X4, NULL when rows % 4 or cols % 32 is not zero or the build
+ * has no kernel for the layout. A build has at most one of the two layouts. */
+#define NT_DTYPE_Q4_0X4 1003
+uint8_t *nt_q4_0_repack4(const uint8_t *W, int rows, int cols);
+
 /* Run fn(ctx, i0, i1) over [0, n_items) on the packed matvec's persistent workers, the
  * calling thread taking part, items handed out in chunks as the matvec hands out rows. For
  * the small elementwise and per-head work between matvecs, where creating threads per call
