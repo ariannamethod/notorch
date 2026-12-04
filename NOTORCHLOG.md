@@ -11,6 +11,50 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-04 — Q4_0 regrouped eight rows to a stream: the UNO Q decodes at llama.cpp's speed
+
+Hand: Defender (Claude, phone-1), branch `claude/armv8-q4-regroup`, based on `4d5dd3f`.
+A kernel benchmark on the UNO Q's Cortex-A53 put the row-major Q4_0 kernel at about 41
+cycles per (row, block) on one core, the same whether the weights came from memory or from
+L2, and the four threads scaled linearly (0.89 → 3.45 GB/s): the cost was instructions, not
+bandwidth. `nt_q4_0_repack8` now regroups a Q4_0 matrix eight rows to a stream
+(`NT_DTYPE_Q4_0X8`, 144 bytes per group and block: eight f16 scales, then each row's nibbles
+XOR 0x88, so two shifts sign-extend them), and the int8 entry points read that layout with
+one activation load serving eight rows, one multiply-accumulate chain per row, and the
+scales, the horizontal sums and the float tail as vector work shared by four rows. Stored
+together the eight rows stay one sequential stream; read from eight row-major places they
+would be eight, which is why four rows at a time without the regrouping measured slower.
+The integers and every row's fmaf per block in ascending order are the row-major ones, so
+the results are the same bits — `tests/test_q4_0x8.c` holds the regrouped matrix to the
+row-major one per token, over ragged row ranges, batched, and threaded. The layout exists
+only on AArch64 builds without SDOT; elsewhere the repack returns NULL and the test says so.
+
+Three things made the difference, each measured in the Harness on the UNO Q (static
+`-march=armv8-a`, Qwen2.5-0.5B Q4_0, 47-token prompt, 64 tokens, temperature 0). Regrouping
+alone moved decode 9.9 → 10.2-10.5 t/s, because the fan-outs cut rows in chunks of 14 for a
+896-row matrix and most rows fell on the one-row path at the group edges; cutting whole
+groups (`nt_q4_0x8_groups_i8`, `..._i8n`) made it 13.0-13.2. gcc kept the eight rows' vectors
+in memory instead of registers — eight multiply-accumulates in the whole batched function,
+not thirty-two — and `GCC unroll 8` on the three row loops took the batched kernel from 23.8
+to 14.2 cycles per (row, block, activation) and decode the rest of the way. Beside the
+matvecs, a decode token's attention heads and its SiLU ran on one core: 6.2 and 4.7 ms of a
+75 ms token. `nt_pool_for` runs such work on the matvec pool's persistent workers, and
+arch_llama hands both to it through `nt_par_pool` (attention 197 → 74 ms, SiLU 150 → 45 ms
+over 32 tokens); the arithmetic per head and per element is unchanged.
+
+Result, two runs each: prefill 23.2/23.6 → 34.7/34.7 t/s and decode 14.3/15.4 → 20.7/20.6
+t/s against the previous step, and against `4d5dd3f` prefill 19.3/19.8 → 34.7 and decode
+9.8 → 20.6-20.7, with the generated text byte-identical throughout (md5 `6ae65491…`).
+llama.cpp `59b7165` on the same board and file gives 54.0 prefill and 20.25 decode. Memory
+for the weights doubles while the GGUF stays mapped (resident 0.36 → 0.69 GiB here).
+`test_q4_0x8` passes 15/15 under gcc and under Termux clang without dotprod; with dotprod it
+reports that the build has no regrouped kernel. Red controls: the scales of rows 4-7 read as
+those of rows 0-3 fail 8 of 15, the last multiply-accumulate dropped fails 15 of 15.
+The A56 builds with dotprod and keeps row-major Q4_0; its decode, which now also hands attention
+and SiLU to the pool, measured 50.0/52.2 → 54.8/53.6 t/s for Q4_0 and 38.0/38.2 → 39.6/39.7
+for Q4_K_M on the four Cortex-A720 cores, same text. The full `make -k test ARM_SIMD=0` in
+the Ubuntu chroot returns 0 in 7m32s.
+
 ## 2026-12-04 — Q4_0 sums its products in int16 lanes on cores without SDOT
 
 Hand: Defender (Claude, phone-1), branch `claude/armv8-int16-dot`, based on `a3f6bef`.

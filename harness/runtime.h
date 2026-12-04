@@ -35,9 +35,17 @@ typedef struct {
     float *f32;         /* expanded copy, allocated only when q has no kernel */
     int dtype, rows, cols;
     int use_i8;         /* the integer path applies to this dtype and shape */
+    uint8_t *own;       /* a regrouped copy q points into, ours to free; else NULL */
 } wt;
 
 int  wt_load(wt *w, gguf_file *gf, const char *name);
+
+/* Regroup a Q4_0 weight eight rows to a stream where the build has the kernel for that
+ * layout (cores without SDOT, see nt_q4_0_repack8): same results bit for bit, about 1.5x
+ * less work per row on a Cortex-A53. Returns 1 when it did; q and dtype then name the copy,
+ * which own holds for the caller to free. Call it only for a weight that is read through
+ * qmv / qmm alone — a slice by wt_expert or a row read by offset expects row-major bytes. */
+int  wt_regroup(wt *w);
 
 /* One expert out of a stacked expert tensor. A mixture stores its experts as one 3-D tensor,
  * which wt_load already reads as a single matrix of n_expert * rows_each rows — so an expert
@@ -107,5 +115,10 @@ void   pf_report(const char *phase, double wall_ms);
  * overrides the core count; below `min_items` the caller's own thread does all of it. */
 typedef void (*nt_par_fn)(void *ctx, int i0, int i1);
 void   nt_par_for(nt_par_fn fn, void *ctx, int n_items, int min_items);
+
+/* The same on notorch's persistent matvec workers (nt_pool_for): no thread is created per
+ * call, so work too small for nt_par_for — one decode token's heads, its SiLU — can still
+ * spread. fn must not call qmv or qmm. Runs fn inline when the pool will not take it. */
+void   nt_par_pool(nt_par_fn fn, void *ctx, int n_items);
 
 #endif
