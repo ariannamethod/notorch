@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef Q35_TILE_BYTES
+#define Q35_TILE_BYTES (1<<25)
+#endif
+enum { TILE=Q35_TILE_BYTES/(int)sizeof(float) };
 
 typedef struct {
     int full, index;
@@ -58,8 +62,18 @@ static int mat(gguf_file *g,wt *w,const char *name,int rows,int cols) {
         fprintf(stderr,"qwen35: invalid matrix %s [%d,%d]\n",name,rows,cols);return 0;
     }
     w->rows=rows;w->cols=cols;
-    /* Explicit F32 CPU path; embedding rows alone stay mapped. */
-    w->f32=gguf_dequant(g,gguf_find_tensor(g,name));return w->f32!=NULL;
+    int ti=gguf_find_tensor(g,name);const gguf_tensor_info *t=&g->tensors[ti];
+    if(t->dtype==GGUF_TYPE_BF16) {
+        /* BF16 rows stay in the file, as embedding rows already did; mm() widens them a
+         * tile at a time. An F32 copy of a 0.8B model is 3 GB of heap on an 8 GB machine. */
+        uint64_t bytes=(uint64_t)rows*(uint64_t)cols*2;
+        if(t->offset>=g->data_size || bytes>g->data_size-t->offset) {
+            fprintf(stderr,"qwen35: matrix %s outside the data section\n",name);return 0;
+        }
+        /* mm() reads whole uint16 values; an odd address falls back to the copy. */
+        if(!((uintptr_t)(g->data+t->offset)&1u)){w->q=g->data+t->offset;w->dtype=GGUF_TYPE_BF16;return 1;}
+    }
+    w->f32=gguf_dequant(g,ti);return w->f32!=NULL;
 }
 static float *vec(gguf_file *g,const char *name,int n,int offset) {
     if(!shape(g,name,1,n,1))return NULL;
@@ -167,7 +181,19 @@ static kv_cache *q35_kv_new(void *ptr,int max_seq) {
 static float sigmoid(float x){return 1.0f/(1.0f+expf(-x));}
 static float silu(float x){return x*sigmoid(x);}
 static float softplus(float x){return x>20?x:log1pf(expf(x));}
-static void mm(float *y,const wt *w,const float *x,int n){mm_t(y,x,w->f32,n,w->cols,w->rows);}
+/* y[t][j] = x[t]·W[j]. A mapped BF16 matrix is widened whole rows at a time into tile
+ * (TILE floats, or one row when a row is longer), bit for bit as gguf_dequant widens it,
+ * and each block of rows lands in its columns of y through the output stride. */
+static void mm(float *y,const wt *w,const float *x,int n,float *tile) {
+    if(w->f32){mm_t(y,x,w->f32,n,w->cols,w->rows);return;}
+    int k=w->cols,step=TILE/k>1?TILE/k:1;
+    for(int r0=0;r0<w->rows;r0+=step) {
+        int r=w->rows-r0<step?w->rows-r0:step;
+        const uint16_t *src=(const uint16_t*)(const void*)(w->q+(size_t)r0*k*2);
+        for(size_t i=0;i<(size_t)r*k;i++){uint32_t bits=(uint32_t)src[i]<<16;float f;memcpy(&f,&bits,4);tile[i]=f;}
+        mm_t_ld(y+r0,w->rows,x,tile,n,k,r);
+    }
+}
 
 typedef struct {
     q35_model *m;q35_layer *a;q35_cache *cache;
@@ -255,7 +281,9 @@ static int q35_forward_all(void *ptr,kv_cache *kv,const int *tokens,const float 
     float *x=cells(n,E),*norm=cells(n,E),*q=cells(n,qw),*z=cells(n,zw),*k=cells(n,K);
     float *aa=cells(n,m->VH),*bb=cells(n,m->VH),*out=cells(n,ow),*tmp=cells(n,E);
     float *gate=cells(n,m->F),*up=cells(n,m->F),*scores=cells(m->H,kv->max_seq);
-    if(!x || !norm || !q || !z || !k || !aa || !bb || !out || !tmp || !gate || !up || !scores){rc=NT_E_MEMORY;goto done;}
+    int tw=TILE;if(E>tw)tw=E;if(m->F>tw)tw=m->F;if(Q>tw)tw=Q;if(VD>tw)tw=VD;
+    float *tile=cells(1,tw);
+    if(!x || !norm || !q || !z || !k || !aa || !bb || !out || !tmp || !gate || !up || !scores || !tile){rc=NT_E_MEMORY;goto done;}
     if(!pos) {
         memset(cache->conv,0,(size_t)m->linear_count*C*m->CK*sizeof(float));
         memset(cache->state,0,(size_t)m->linear_count*m->VH*m->KD*m->VD*sizeof(float));
@@ -268,9 +296,9 @@ static int q35_forward_all(void *ptr,kv_cache *kv,const int *tokens,const float 
     for(int l=0;l<m->L;l++) {
         q35_layer *a=&m->layers[l];
         for(int t=0;t<n;t++)rmsnorm(norm+(size_t)t*E,x+(size_t)t*E,a->in_norm,E,m->eps);
-        mm(q,&a->q,norm,n);
+        mm(q,&a->q,norm,n,tile);
         if(a->full) {
-            mm(k,&a->k,norm,n);mm(z,&a->v,norm,n);
+            mm(k,&a->k,norm,n,tile);mm(z,&a->v,norm,n,tile);
             for(int t=0;t<n;t++) {
                 for(int h=0;h<m->H;h++) {
                     float *qh=q+(size_t)t*2*Q+h*2*m->HD;
@@ -286,7 +314,7 @@ static int q35_forward_all(void *ptr,kv_cache *kv,const int *tokens,const float 
             }
             attention_context ac={m,a,cache,q,out,scores,n,pos};nt_par_for(attention_heads,&ac,m->H,2);
         } else {
-            mm(z,&a->z,norm,n);mm(aa,&a->a,norm,n);mm(bb,&a->b,norm,n);
+            mm(z,&a->z,norm,n,tile);mm(aa,&a->a,norm,n,tile);mm(bb,&a->b,norm,n,tile);
             float *hist=cache->conv+(size_t)a->index*C*m->CK;
             for(int t=0;t<n;t++)for(int c=0;c<C;c++) {
                 float *h=hist+(size_t)c*m->CK;
@@ -295,22 +323,22 @@ static int q35_forward_all(void *ptr,kv_cache *kv,const int *tokens,const float 
             }
             delta_context dc={m,a,cache,q,z,aa,bb,out,n};nt_par_for(delta_heads,&dc,m->VH,2);
         }
-        mm(tmp,&a->o,out,n);
+        mm(tmp,&a->o,out,n,tile);
         for(size_t i=0;i<(size_t)n*E;i++)x[i]+=tmp[i];
         if(post_attention && (rc=post_attention(user,l,pos,n,E,x)))goto done;
         for(int t=0;t<n;t++)rmsnorm(norm+(size_t)t*E,x+(size_t)t*E,a->ffn_norm,E,m->eps);
-        mm(gate,&a->gate,norm,n);mm(up,&a->up,norm,n);
+        mm(gate,&a->gate,norm,n,tile);mm(up,&a->up,norm,n,tile);
         for(size_t i=0;i<(size_t)n*m->F;i++)gate[i]=silu(gate[i])*up[i];
-        mm(tmp,&a->down,gate,n);
+        mm(tmp,&a->down,gate,n,tile);
         for(size_t i=0;i<(size_t)n*E;i++)x[i]+=tmp[i];
         if(post_block && (rc=post_block(user,l,pos,n,E,x)))goto done;
     }
     if(logits || hidden)rmsnorm(norm,x+(size_t)(n-1)*E,m->norm,E,m->eps);
-    if(logits)mm(logits,&m->head,norm,1);
+    if(logits)mm(logits,&m->head,norm,1,tile);
     if(hidden)memcpy(hidden,norm,(size_t)E*sizeof(float));
     cache->next=pos+n;
 done:
-    free(x);free(norm);free(q);free(z);free(k);free(aa);free(bb);free(out);free(tmp);free(gate);free(up);free(scores);
+    free(x);free(norm);free(q);free(z);free(k);free(aa);free(bb);free(out);free(tmp);free(gate);free(up);free(scores);free(tile);
     return rc;
 }
 static int q35_forward_hooks(void *m,kv_cache *kv,const int *tokens,int n,int pos,
