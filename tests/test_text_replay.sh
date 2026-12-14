@@ -88,14 +88,15 @@ test ! -s out
 cmp sync worker
 
 # The raw-ID path captures its actual IDs rather than applying the wrapper twice.
-NT_TOKENS='3,4,32,5' NT_CHAT='1|2|5' run --learn-experts --portable-spore \
-    --spore-out raw-awake --replay-out raw-episode source ' ignored'
+# Subshells around VAR=x run/reject: macOS /bin/sh keeps the assignment after a function call.
+(NT_TOKENS='3,4,32,5' NT_CHAT='1|2|5' run --learn-experts --portable-spore \
+    --spore-out raw-awake --replay-out raw-episode source ' ignored')
 cmp episode raw-episode
 cmp awake raw-awake
 
 # With no explicit stop, replay traverses the requested budget and restarts.
-NT_CHAT='3,4|5|' run --learn-experts --portable-spore --spore-out continuing \
-    --replay-out continuing-episode source ' exposure'
+(NT_CHAT='3,4|5|' run --learn-experts --portable-spore --spore-out continuing \
+    --replay-out continuing-episode source ' exposure')
 NT_CHAT='||' "$bin" -q --experts --learn-experts --expert-trace --replay-only continuing-episode \
     --spore-in continuing --portable-spore --spore-out default-budget source >out 2>trace
 test ! -s out
@@ -106,8 +107,8 @@ test ! -s out
 grep -q '^doe replay-end cycle=2 .* choices=32 elections=36 stop=0 learn=1$' trace
 
 # Sparse replay exposes only private native routes on the fresh cache.
-NT_CHAT='||' run --learn-experts --portable-spore --spore-out sparse-awake \
-    --replay-out sparse-episode sparse ' exposure'
+(NT_CHAT='||' run --learn-experts --portable-spore --spore-out sparse-awake \
+    --replay-out sparse-episode sparse ' exposure')
 run --moe-trace --learn-experts --replay-only sparse-episode --spore-in sparse-awake \
     --spore-out sparse-replayed sparse
 test ! -s out
@@ -140,7 +141,7 @@ reject --experts --learn-experts --replay-only episode --spore-in awake --spore-
 reject --experts --learn-experts --replay-only episode --spore-in awake --spore-out refused -T source
 reject --experts --learn-experts --replay-only episode --spore-in awake --spore-out refused -A source
 reject --experts --learn-experts --replay-only episode --spore-in awake --spore-out refused -r 2 source
-NT_TOKENS=3 reject --experts --learn-experts --replay-only episode --spore-in awake --spore-out refused source
+(NT_TOKENS=3 reject --experts --learn-experts --replay-only episode --spore-in awake --spore-out refused source)
 reject --experts --learn-experts --replay-only episode --spore-in moved --spore-out refused wider
 reject --experts --body-memory awake --spore-out refused source ' exposure'
 reject --experts --spore-in awake --body-memory moved --spore-out refused source ' exposure'
@@ -151,7 +152,7 @@ reject --replay-out refused-episode --spore-out refused source ' exposure'
 reject --experts --replay-out refused-episode --spore-out refused -n 0 source ' exposure'
 reject --experts --replay-out refused-episode --spore-out refused -t nan source ' exposure'
 reject --experts --learn-experts --replay-only missing-episode --spore-in awake --spore-out refused source
-NT_CHAT='||34' reject --experts --replay-out refused-episode --spore-out refused source ' exposure'
+(NT_CHAT='||34' reject --experts --replay-out refused-episode --spore-out refused source ' exposure')
 cp episode immutable-copy
 reject --experts --replay-out episode --spore-out refused source ' exposure'
 cmp episode immutable-copy
