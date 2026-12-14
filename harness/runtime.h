@@ -71,6 +71,8 @@ void qmv(float *out, const wt *w, const float *x);
 void qmm(float *out, const wt *w, const float *X, int n);
 
 void  mm_t(float *C, const float *A, const float *B, int m, int k, int n);
+/* mm_t into n columns of a wider C whose rows are ldc floats apart */
+void  mm_t_ld(float *C, int ldc, const float *A, const float *B, int m, int k, int n);
 float dot_f32(const float *a, const float *b, int n);
 void  axpy_f32(float *y, float alpha, const float *x, int n);
 void  rmsnorm(float *out, const float *x, const float *w, int n, float eps);

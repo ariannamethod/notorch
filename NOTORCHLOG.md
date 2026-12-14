@@ -11,6 +11,48 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-14 — Qwen3.5 BF16 matrices stay in the file mapping
+
+Hand: Claude (Opus 5.5, neo), branch `claude/qwen35-bf16-mapped`, based on `eebeb8c`.
+The qwen35 loader expanded every matrix to an F32 heap copy; only embedding rows stayed
+mapped. For OneJev-0.8B (321 BF16 tensors) that is 3.0 GB of heap: `lm_head` holds
+254,279,680 values and the layers 498,113,344. On an 8 GB MacBook Neo the reviewer that
+loads it ran at 3.4–3.5 GB peak RSS and grew swap by 1 GB per benchmark. A BF16 matrix is
+now a pointer into the GGUF data, after the same extent check `gguf_dequant` makes; an odd
+address falls back to the copy, and F32 matrices are still copied. `mm()` widens whole rows
+into a 32 MB tile, bit for bit as `gguf_dequant` widens them, and multiplies through the new
+`mm_t_ld` in the runtime: `mm_t` with the output stride of the whole matrix. Every layer matrix of the 0.8B fits one tile, so the
+layers make the same BLAS calls as the F32 path; only `lm_head` spans tiles.
+
+Gate: `test_qwen35` rewrites its fixture with BF16 matrices and with F32 matrices holding
+the same bf16-rounded values, and requires identical logits through prefill chunks and
+decode in two builds: BLAS at the default tile, and `test_qwen35_tiles` without BLAS at
+96-byte tiles, where every matrix spans many ragged tiles. Dropping the row offset of the
+tile source makes the tiled build fail 14 of 30 checks. With BLAS and 96-byte tiles the
+result is not exact: Accelerate rounds a 3-row tile differently from the whole matrix
+(up to 7.15e-7 on an A18 Pro), so the many-tile case is held exact without BLAS only.
+Green on Neo (Accelerate), Mac mini M4 Pro (Accelerate) and an i5-8500T (OpenBLAS).
+
+JOVOVICH (OneJev-0.8B BF16, `bench-review`: six `draw.c` reviews, prefill in 32-token
+chunks; two runs each, median per answer and peak RSS of the reviewer):
+
+| Host | F32 copy | BF16 mapped |
+| --- | --- | --- |
+| Neo, A18 Pro, 8 GB | 1.865 / 1.481 s, 3505 / 3431 MB | 1.443 / 1.526 s, 1920 / 1869 MB |
+| Mac mini, M4 Pro | 0.746 / 0.714 s, 4393 MB | 0.929 / 0.932 s, 1824 / 1838 MB |
+| i5-8500T, OpenBLAS | 4.05 / 4.01 s, 4868 MB | 6.89 / 6.91 s, 2031 / 2032 MB |
+
+On Neo swap no longer grows and no answer spikes (the F32 run had a 7.6 s interval). The
+`draw.c` probability of CONCERN is identical to the F32 path on all three hosts, and the
+eight #96 decisions match to the printed six decimals. The big hosts lose speed because
+each 32-token chunk widens all 0.5 G layer values again. Spreading the widening over
+`nt_par_pool` made the i5 take 63 s per answer, its spinning workers against OpenBLAS's
+threads; `nt_par_for` gave 1.04 s on the M4 Pro and 6.05 s on the i5. Tiles of 1–8 MB were
+up to 5% faster on Neo but split layer matrices, and moved the i5 answer by up to 1.25e-6
+against the F32 path. ggml's
+BLAS backend converts BF16 weights the same way, per call, for batches of 32 and more
+(`ggml-blas.cpp`). The speed path is packed Q8_0 on the int8 kernels; not done here.
+
 ## 2026-12-04 — EmbeddingGemma 2 attention runs through the BLAS backend
 
 Hand: Claude (Opus 5.5, neo), branch `claude/eg2-attention-blas`, based on `a3f6bef`.

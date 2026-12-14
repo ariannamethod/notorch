@@ -7,6 +7,7 @@
 /qwen35_to_gguf
 /qwen35_tokenize
 /test_qwen35
+/test_qwen35_tiles
 /test_qwen35_text
 /test_lfm3
 /lfm3_omni_to_gguf

@@ -136,6 +136,20 @@ void mm_t(float *C, const float *A, const float *B, int m, int k, int n) {
 #endif
 }
 
+void mm_t_ld(float *C, int ldc, const float *A, const float *B, int m, int k, int n) {
+#ifdef USE_BLAS
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                m, n, k, 1.0f, A, k, B, k, 0.0f, C, ldc);
+#else
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < n; j++) {
+            float s = 0;
+            for (int p = 0; p < k; p++) s += A[(size_t)i*k+p] * B[(size_t)j*k+p];
+            C[(size_t)i*ldc+j] = s;
+        }
+#endif
+}
+
 void qmv(float *out, const wt *w, const float *x) {
     if (w->use_i8 && nt_qmatvec_i8(out, w->q, w->dtype, x, w->rows, w->cols) == 0) return;
     if (w->q && nt_qmatvec(out, w->q, w->dtype, x, w->rows, w->cols) == 0) return;

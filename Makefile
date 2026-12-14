@@ -430,6 +430,8 @@ qwen35_tokenize: tools/qwen35_tokenize.c tools/narrow_json.h examples/bpe.c exam
 test_qwen35: tests/test_qwen35.c tests/qwen35_fixture.h tests/qwen35_gqa_fixture.h $(QWEN35_SRC) $(HARNESS_HDR) $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o $@ tests/test_qwen35.c $(QWEN35_SRC) -lm $(BLAS_LIBS)
 	./test_qwen35
+	$(CC) $(CFLAGS) -DQ35_TILE_BYTES=96 -o test_qwen35_tiles tests/test_qwen35.c $(QWEN35_SRC) -lm
+	./test_qwen35_tiles
 
 test: test_qwen35
 
