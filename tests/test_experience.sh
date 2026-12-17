@@ -96,8 +96,10 @@ reject source - parent - bad sync 1 8 refused inputs
 reject source - parent - awake bad 1 8 refused inputs
 reject source - parent - awake sync 1 7 refused inputs
 reject source - parent - awake sync 1 9 refused inputs
-NT_CHAT='3|4|' reject source - parent - awake sync 1 8 refused inputs
-NT_TOKENS=3 reject source - parent - awake sync 1 8 refused inputs
+# Subshells: macOS /bin/sh keeps VAR=x after a function call, and the partial run below
+# would inherit the refused NT_CHAT.
+(NT_CHAT='3|4|' reject source - parent - awake sync 1 8 refused inputs)
+(NT_TOKENS=3 reject source - parent - awake sync 1 8 refused inputs)
 printf '\300\257\n' >invalid-utf8
 reject source - parent - awake sync 1 1 refused invalid-utf8
 printf ' exposure\000hidden\n' >embedded-nul

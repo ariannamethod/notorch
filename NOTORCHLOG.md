@@ -11,6 +11,23 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-14 — Two macOS test failures were one shell leak
+
+Hand: Claude (Opus 5.5, neo), branch `claude/fix-experience-text-replay`, based on `622a29d`.
+On macOS `make test` stopped at `check_experience`, and `make -k test` also failed
+`check_text_replay`; on Linux both pass. Both scripts call their own shell functions with
+an assignment in front (`NT_CHAT='3|4|' reject …`). POSIX leaves it unspecified whether
+such an assignment outlives the function call: dash drops it, and macOS `/bin/sh` (bash 3.2
+in POSIX mode) keeps it. The refused `NT_CHAT` then reached the partial-block run of
+`doe_experience`, which correctly refused its input, so `partial/state-1.gguf` never
+appeared. The seven prefixed calls across the 20 test scripts (two in
+`test_experience.sh`, five in `test_text_replay.sh`) now run in subshells. No runtime file
+changed.
+
+Proof: MacBook Neo, macOS 26.4.1: both targets green; one call left unwrapped turns
+`check_experience` red again (rc 2); `make -k test` rc 0 with no failing target. Ubuntu
+24.04 on an i5-8500T, `/bin/sh` = dash: both targets green with the same files.
+
 ## 2026-12-14 — Qwen3.5 BF16 matrices stay in the file mapping
 
 Hand: Claude (Opus 5.5, neo), branch `claude/qwen35-bf16-mapped`, based on `eebeb8c`.
