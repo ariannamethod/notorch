@@ -12,8 +12,8 @@
 ## tl;dr
 
 ```sh
-# run a GGUF
-./notorch model.gguf
+# build and run a GGUF
+make harness && ./notorch model.gguf
 
 # run it with living experts
 ./notorch --experts --learn-experts --spore-out memory.gguf model.gguf
