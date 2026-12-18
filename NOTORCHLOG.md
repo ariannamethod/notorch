@@ -11,6 +11,18 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-18 — The TL;DR builds the Harness before it runs it
+
+Hand: Codex, branch `codex/readme-tldr-build`, based on `ea8ae7e`.
+The first compact GGUF command invoked `./notorch` while leaving its binary as
+an invisible prerequisite. A clean checkout does not contain that binary. The
+same one-line surface now runs `make harness && ./notorch model.gguf`; the
+living-expert line follows it and reuses the binary just built.
+
+Proof: the Makefile's `harness` target depends on `notorch`, whose recipe
+writes the `notorch` executable, and the full `run a model` section already
+documents that build-before-run order. Documentation only; no runtime tests run.
+
 ## 2026-12-18 — The README opens with the executable surface
 
 Hand: Codex, branch `codex/readme-tldr-proof`, based on `c04fbe0`.
