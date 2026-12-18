@@ -11,6 +11,22 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-18 — The README opens with the executable surface
+
+Hand: Codex, branch `codex/readme-tldr-proof`, based on `c04fbe0`.
+The top of the README named the framework and its refusal, then sent a first-time
+visitor into the badge and long table of contents before exposing the executable
+surface. A compact `tl;dr` under `"fuck torch"` now shows ordinary GGUF chat,
+the same body with a living expert parliament that can publish its spore, and a
+direct route to the existing explicit training section. No runtime or interface
+changed.
+
+Proof: the plain command is the no-prompt chat invocation already documented in
+`run a model`; the parliament command uses the existing
+`--experts --learn-experts --spore-out` contract documented in
+`DoE. Living experts in the Harness`; the training link resolves to
+`## train a model`. Documentation only; no runtime tests run.
+
 ## 2026-12-14 — Two macOS test failures were one shell leak
 
 Hand: Claude (Opus 5.5, neo), branch `claude/fix-experience-text-replay`, based on `622a29d`.
