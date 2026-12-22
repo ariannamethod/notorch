@@ -1,0 +1,70 @@
+# make test on every push to main and every pull request.
+# The gates are the proof; until now they ran only by hand.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  make-test:
+    name: make test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest: x86_64 + OpenBLAS (AVX2 kernels)
+        # ubuntu-24.04-arm: aarch64 + OpenBLAS (NEON / dotprod kernels)
+        # macos-latest: arm64 + Accelerate
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenBLAS (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libopenblas-dev pkg-config
+
+      - name: Toolchain
+        run: |
+          uname -a
+          cc --version
+          python3 --version
+
+      - name: make -k test
+        run: |
+          JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
+          make -k -j"$JOBS" test 2>&1 | tee test.log
+          exit "${PIPESTATUS[0]}"
+        shell: bash
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### make test — ${{ matrix.os }}"
+            echo '```'
+            grep -E 'FAIL|ALL PASS|[0-9]+ passed, [0-9]+ failed|checks, [0-9]+ failures' test.log | grep -v ' 0 failed\| 0 failures' | head -40 || true
+            echo "unique compiler warnings: $(grep -oE '^[^ :]+\.[ch]:[0-9]+:[0-9]+: warning:' test.log | sort -u | wc -l)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.os }}
+          path: test.log
+          retention-days: 14

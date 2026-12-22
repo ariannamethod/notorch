@@ -11,6 +11,36 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-22 — CI runs `make test` on three machines; `nt_image_load_mem` gets a test
+
+Hand: Claude, branch `claude/ci-make-test`, based on `728804a` (v5.1.0).
+Until now CI held CodeQL alone; every gate in this log ran only by hand.
+`.github/workflows/test.yml` runs `make -k test` on every push to `main` and every
+pull request, with `fail-fast: false`, on `ubuntu-latest` (x86_64, OpenBLAS, AVX2
+kernels), `ubuntu-24.04-arm` (aarch64, OpenBLAS, NEON/dotprod kernels) and
+`macos-latest` (arm64, Accelerate). It needs no network and no torch: the
+torch/transformers/sentencepiece scripts under `tests/` are fixture generators that
+`make test` does not run. The log is kept as an artifact; the job summary carries
+any failure lines and the count of unique compiler warnings.
+
+`nt_image_load_mem` was public, untested, and a copy of `nt_image_load`'s body,
+which is why `-Wunused-function` fired in `test_vision`. Both loaders now hand the
+stb_image buffer to one `nt_image_from_stbi`, so a file and the same bytes in memory
+take one conversion path. `test_vision` checks that the fixture BMP loaded from
+memory equals the file load bit for bit (RGB and gray, `memcmp` over the float
+CHW data) and that a 16-byte zero buffer and a 20-byte truncated header return NULL.
+
+Proof: on a clean checkout (x86_64, two cores, OpenBLAS) `make -k test` exits 0 with
+no FAIL line; `test_vision` reports 78 passed, 0 failed, five of them the new
+memory-load checks. The first CI run of PR #233 passed on all three runners — the
+first time the ARM and macOS gates ran in CI. Unique compiler warnings across
+`make test` went from 68 to 67.
+
+Open: 67 warnings remain. The ones that are more than noise: `%llu` handed a
+`uint64_t` in `gguf_print_info` (`gguf.c`), unused `ones`/`nsub` and a
+`nt_qjob_i8` initializer that leaves `fnn` unset in the AVX int8 kernels
+(`notorch.c`), and `-Wformat-truncation` on path buffers in the tests.
+
 ## 2026-12-18 — The TL;DR builds the Harness before it runs it
 
 Hand: Codex, branch `codex/readme-tldr-build`, based on `ea8ae7e`.
