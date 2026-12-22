@@ -88,6 +88,36 @@ static void test_load(void) {
     nt_image_free(gray);
 }
 
+/* ── Test: loading from memory ── */
+static void test_load_mem(void) {
+    printf("\n── image loading from memory ──\n");
+    write_test_bmp(bmp);
+
+    unsigned char buf[256];
+    FILE* f = fopen(bmp, "rb");
+    size_t len = f ? fread(buf, 1, sizeof buf, f) : 0;
+    if (f) fclose(f);
+    ASSERT(len == 102, "fixture BMP read into memory (102 bytes)");
+
+    const int chans[2] = {3, 1};
+    for (int k = 0; k < 2; k++) {
+        nt_image* a = nt_image_load(bmp, chans[k]);
+        nt_image* b = nt_image_load_mem(buf, (int)len, chans[k]);
+        int same = a && b && a->width == b->width && a->height == b->height
+                && a->channels == b->channels
+                && memcmp(a->data, b->data,
+                          (size_t)a->channels * a->height * a->width * sizeof(float)) == 0;
+        ASSERT(same, chans[k] == 3 ? "memory load equals file load bit for bit (RGB)"
+                                   : "memory load equals file load bit for bit (gray)");
+        if (a) nt_image_free(a);
+        if (b) nt_image_free(b);
+    }
+
+    unsigned char junk[16] = {0};
+    ASSERT(nt_image_load_mem(junk, (int)sizeof junk, 3) == NULL, "garbage buffer returns NULL");
+    ASSERT(nt_image_load_mem(buf, 20, 3) == NULL, "truncated header returns NULL");
+}
+
 /* ── Test: resize ── */
 static void test_resize(void) {
     printf("\n── resize ──\n");
@@ -376,6 +406,7 @@ int main(void) {
     printf("═══════════════════════════════════════════\n");
 
     test_load();
+    test_load_mem();
     test_resize();
     test_crop();
     test_normalize();

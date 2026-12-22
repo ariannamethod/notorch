@@ -31,11 +31,10 @@ typedef struct {
     int channels;   // 1 (grayscale) or 3 (RGB)
 } nt_image;
 
-// Load image from file. Returns NULL on failure.
-// Channels: 0=auto, 1=grayscale, 3=RGB
-static nt_image* nt_image_load(const char* path, int desired_channels) {
-    int w, h, c;
-    unsigned char* raw = stbi_load(path, &w, &h, &c, desired_channels);
+// Take ownership of an stb_image uint8 HWC buffer and return float CHW in [0, 1].
+// Both loaders below go through here, so a file and the same bytes in memory
+// give the same image.
+static nt_image* nt_image_from_stbi(unsigned char* raw, int w, int h, int c, int desired_channels) {
     if (!raw) return NULL;
     if (desired_channels > 0) c = desired_channels;
 
@@ -55,26 +54,20 @@ static nt_image* nt_image_load(const char* path, int desired_channels) {
     return img;
 }
 
-// Load image from memory buffer
+// Load image from file. Returns NULL on failure.
+// Channels: 0=auto, 1=grayscale, 3=RGB
+static nt_image* nt_image_load(const char* path, int desired_channels) {
+    int w, h, c;
+    unsigned char* raw = stbi_load(path, &w, &h, &c, desired_channels);
+    return nt_image_from_stbi(raw, w, h, c, desired_channels);
+}
+
+// Load image from memory buffer. Returns NULL on failure.
+// Channels as in nt_image_load.
 static nt_image* nt_image_load_mem(const unsigned char* buf, int len, int desired_channels) {
     int w, h, c;
     unsigned char* raw = stbi_load_from_memory(buf, len, &w, &h, &c, desired_channels);
-    if (!raw) return NULL;
-    if (desired_channels > 0) c = desired_channels;
-
-    nt_image* img = (nt_image*)calloc(1, sizeof(nt_image));
-    img->width = w;
-    img->height = h;
-    img->channels = c;
-    img->data = (float*)malloc((size_t)c * h * w * sizeof(float));
-
-    for (int ch = 0; ch < c; ch++)
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-                img->data[ch * h * w + y * w + x] = raw[(y * w + x) * c + ch] / 255.0f;
-
-    stbi_image_free(raw);
-    return img;
+    return nt_image_from_stbi(raw, w, h, c, desired_channels);
 }
 
 // Free image
