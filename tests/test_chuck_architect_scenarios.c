@@ -194,7 +194,7 @@ static int test_interruptions(void) {
     }
     char directory[NT_TMP_MAX]; nt_test_tmp(directory, sizeof directory, "chuck-scenario-stage-XXXXXX");
     REQUIRE(mkdtemp(directory), "temporary lives directory");
-    char path[256]; snprintf(path, sizeof path, "%s/life.bin", directory);
+    char path[256]; nt_test_fmt(path, sizeof path, "%s/life.bin", directory);
     for (size_t cut = 0; cut < sizeof cuts / sizeof *cuts; ++cut)
         for (int phase = 0; phase < 3; ++phase) {
             world *saved = &checkpoints[cut][phase];
@@ -244,7 +244,7 @@ static int test_interleaved_lives(void) {
     char directory[NT_TMP_MAX]; nt_test_tmp(directory, sizeof directory, "chuck-scenario-lives-XXXXXX");
     REQUIRE(mkdtemp(directory), "temporary independent lives");
     char paths[2][256];
-    for (int who = 0; who < 2; ++who) snprintf(paths[who], sizeof paths[who], "%s/%d.bin", directory, who);
+    for (int who = 0; who < 2; ++who) nt_test_fmt(paths[who], sizeof paths[who], "%s/%d.bin", directory, who);
     for (int step = 0; step < LENGTH; ++step)
         for (int turn = 0; turn < 2; ++turn) {
             int who = turn ^ (step % 2);

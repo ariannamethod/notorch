@@ -186,15 +186,15 @@ int main(int argc, char **argv) {
     }
     char dir[NT_TMP_MAX], path[256], cmd[1024], convert[512], tsv[256]; nt_test_tmp_sh(dir, sizeof dir, "notorch-qe-text-XXXXXX");
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
-    snprintf(path, sizeof(path), "%s/tokenizer.json", dir);
-    snprintf(convert, sizeof(convert), "./qwen3embedding_to_gguf --tokenizer '%s' '%s/tok.gguf' >/dev/null 2>&1", path, dir);
+    nt_test_fmt(path, sizeof(path), "%s/tokenizer.json", dir);
+    nt_test_fmt(convert, sizeof(convert), "./qwen3embedding_to_gguf --tokenizer '%s' '%s/tok.gguf' >/dev/null 2>&1", path, dir);
     const int refusals[] = {MARKS_REGEX, FALLBACK, WITH_BOS, LSTRIP};
     for (int i = 0; i < 4; i++) { write_tokenizer(path, refusals[i]); CHECK(sh(convert) != 0, "converter refuses a tokenizer of another scheme"); }
     write_tokenizer(path, VALID);
     CHECK(sh(convert) == 0, "converter writes the tokenizer GGUF");
     CHECK(sh(convert) != 0, "converter refuses an existing output");
 
-    snprintf(path, sizeof(path), "%s/tok.gguf", dir);
+    nt_test_fmt(path, sizeof(path), "%s/tok.gguf", dir);
     qe_tokenizer t;
     if (qe_tokenizer_load(&t, path)) return 1;
     CHECK(bpe_n_vocab(t.bpe) == NV && t.eos == EOT && t.n_added == 2 && !bpe_add_bos(t.bpe), "tokenizer loads with its framing");
@@ -251,48 +251,48 @@ int main(int argc, char **argv) {
     CHECK(!strcmp(qe_prefix("document"), "") && !qe_prefix("Query") && !qe_prefix("none"), "upstream condition names only");
     qe_tokenizer_free(&t);
 
-    snprintf(path, sizeof(path), "%s/model.gguf", dir);
+    nt_test_fmt(path, sizeof(path), "%s/model.gguf", dir);
     write_model(path, 6);
-    snprintf(tsv, sizeof(tsv), "%s/in.tsv", dir);
+    nt_test_fmt(tsv, sizeof(tsv), "%s/in.tsv", dir);
     struct { const char *rows; int ok; } rows[] = {
         {"t1\t!a\nt2\t12\n", 1}, {"t3\ta\tb\n", 0}, {"t4\ta\r\n", 0}, {"t5\t1 2 3 4 5 6\n", 0}, {"t6\ta\xFF\n", 0},
         {"t7\ta \n", 0},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); i++) {
         put(tsv, rows[i].rows);
-        snprintf(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/out%zu.jsonl' "
+        nt_test_fmt(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/out%zu.jsonl' "
                  "--tokenizer '%s/tok.gguf' --condition document 2>/dev/null", dir, tsv, dir, i, dir);
         CHECK((sh(cmd) == 0) == rows[i].ok, rows[i].ok ? "CLI text mode runs" : "CLI refuses TAB, CR, over-long, lossy and padded rows");
     }
-    snprintf(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/bad.jsonl' --tokenizer '%s/tok.gguf' "
+    nt_test_fmt(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/bad.jsonl' --tokenizer '%s/tok.gguf' "
              "--condition none 2>/dev/null", dir, tsv, dir, dir);
     CHECK(sh(cmd) != 0, "unknown condition refused");
     put(tsv, "t8\ta<|endoftext|>\n");
-    snprintf(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/literal.jsonl' --tokenizer '%s/tok.gguf' "
+    nt_test_fmt(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/literal.jsonl' --tokenizer '%s/tok.gguf' "
              "--condition document 2>'%s/literal.err'", dir, tsv, dir, dir, dir);
     int literal_rc = sh(cmd);
-    snprintf(path, sizeof(path), "%s/literal.err", dir);
+    nt_test_fmt(path, sizeof(path), "%s/literal.err", dir);
     char *err = nj_load(path, NULL);
     CHECK(literal_rc != 0 && err && strstr(err, "row 1: holds the added-token literal \"<|endoftext|>\""), "CLI refuses an added-token literal by name");
     free(err);
     FILE *nul = fopen(tsv, "wb");
     if (!nul || fwrite("t9\t!a\0b\n", 1, 8, nul) != 8 || fclose(nul)) { perror(tsv); return 1; }
-    snprintf(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/nul.jsonl' --tokenizer '%s/tok.gguf' "
+    nt_test_fmt(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/nul.jsonl' --tokenizer '%s/tok.gguf' "
              "--condition document 2>'%s/nul.err'", dir, tsv, dir, dir, dir);
     int nul_rc = sh(cmd);
-    snprintf(path, sizeof(path), "%s/nul.err", dir);
+    nt_test_fmt(path, sizeof(path), "%s/nul.err", dir);
     err = nj_load(path, NULL);
     CHECK(nul_rc != 0 && err && strstr(err, "row 1: NUL byte inside the row"), "CLI refuses a NUL byte");
     free(err);
-    snprintf(tsv, sizeof(tsv), "%s/ids.tsv", dir);
+    nt_test_fmt(tsv, sizeof(tsv), "%s/ids.tsv", dir);
     char id_rows[64];
     snprintf(id_rows, sizeof(id_rows), "t1\t%d %d\n", 256 + 3, EOT);
     put(tsv, id_rows);
     snprintf(cmd, sizeof(cmd), "./qwen3embedding_encode '%s/model.gguf' '%s' '%s/ids.jsonl' 2>/dev/null", dir, tsv, dir);
     CHECK(sh(cmd) == 0, "CLI ID mode runs");
-    snprintf(path, sizeof(path), "%s/out0.jsonl", dir);
+    nt_test_fmt(path, sizeof(path), "%s/out0.jsonl", dir);
     char *text_out = nj_load(path, NULL);
-    snprintf(path, sizeof(path), "%s/ids.jsonl", dir);
+    nt_test_fmt(path, sizeof(path), "%s/ids.jsonl", dir);
     char *id_out = nj_load(path, NULL);
     char want1[32], want2[32];
     snprintf(want1, sizeof(want1), "[%d,%d]", 256 + 3, EOT);
@@ -307,7 +307,7 @@ int main(int argc, char **argv) {
                           "out1.jsonl", "out2.jsonl", "out3.jsonl", "out4.jsonl", "out5.jsonl", "literal.jsonl",
                           "literal.err", "nul.jsonl", "nul.err"};
     for (size_t i = 0; i < sizeof(made) / sizeof(*made); i++) {
-        snprintf(path, sizeof(path), "%s/%s", dir, made[i]);
+        nt_test_fmt(path, sizeof(path), "%s/%s", dir, made[i]);
         unlink(path);
     }
     CHECK(rmdir(dir) == 0, "no stray output left behind");

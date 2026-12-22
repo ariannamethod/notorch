@@ -11,6 +11,59 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-22 — 67 compiler warnings to 1: dead kernel code, a cut fixture path, a wrong format
+
+Hand: Claude, branch `claude/warnings-cleanup`, based on `b697775`.
+`make test` printed 67 unique warnings. Each was read; one is left standing on purpose.
+
+**Dead code in the AVX2 int8 kernels.** `ones = _mm256_set1_epi16(1)` in
+`nt_q6_k_rows_i8`, `nt_q4_k_rows_i8` and `nt_q4_k_rows_i8n`, and `nsub = k / 32` in
+`nt_q4_k_rows_i8`. Both are the old reduction's leftovers: the pair sum used to be
+`madd_epi16(ones, maddubs(w, a))`, and per-32 activation scales needed `nsub`. When the
+sub-block scale moved inside `madd_epi16` (ggml's shape) and the activation took one scale
+per 256 values, the scale took the ones' place and `nsub` lost its reader in the per-token
+kernel. The batched `nt_q4_k_rows_i8n` still reads its `nsub` and keeps it.
+The gathered dispatch in `nt_qmatvec_i8_gather` filled `nt_qjob_i8` positionally and left
+`fnn` to zero-initialization, the slot the struct comment warned about; it now names every
+field, like the other three dispatches, and the comment says so.
+
+**A fixture path cut silently.** Fifty-four `snprintf` calls in nine tests built paths and
+shell commands inside a fixture directory of up to 256 bytes into 128- and 256-byte buffers
+and never checked the result. Measured before the fix: with a 115-byte `$TMPDIR` the
+directory is 140 bytes, `model.gguf`, `named.gguf` and `tokenizer.gguf` in
+`test_harness_tokenizer` all came back as the same 127 bytes, and the test went red on
+`explicit override wins over embedded` — on the `$TMPDIR`, not the code. `nt_test_tmp.h`
+gains `nt_test_fmt`, a `printf`-checked `vsnprintf` that stops the test with exit 2 and the
+format when a result does not fit; every one of the 54 calls goes through it.
+
+**Smaller.** `gguf_print_info` handed `uint64_t` to `%llu`; it uses `PRIu64`. The BPE merge
+key in `examples/bpe.c` is built with two `memcpy` under the length guard that was already
+there, instead of an `snprintf` the compiler could not see the guard for. One
+`if(m)...;gguf_close(tg);` line in `test_smolvlm_vision` is split so the indentation stops
+suggesting the `if` guards the close; it never did, and behaviour is unchanged.
+
+Proof, x86_64, two cores, OpenBLAS:
+- `make -k test` exits 0, no FAIL; unique warnings 67 → 1.
+- `objdump -d` of `nt_q6_k_rows_i8` (201 instructions), `nt_q4_k_rows_i8` (207),
+  `nt_q4_k_rows_i8n` (477) and `nt_qmatvec_i8_gather` (338), built from `origin/main` and
+  from this branch with the Makefile's flags: identical instruction streams, identical
+  `.text` (162,439 bytes). The kernels' numbers cannot move.
+- 115-byte `$TMPDIR`: `test_harness_tokenizer` was a false FAIL; now exits 2 with
+  `fixture path or command does not fit 128 bytes: format "%s/model.gguf"`. Default
+  `$TMPDIR`: `HARNESS_TOKENIZER_OK (75 checks)`.
+- Gates broken on purpose. `.rows_each = rows_each + 1` in the gathered dispatch:
+  `test_qgather` red, `row 1024 of 8192 differs — loop -10.6651869, gather -8.11963177`.
+  The test from the entry below, which had not yet failed once: `nt_image_load_mem` made to
+  ignore `desired_channels` turns `memory load equals file load bit for bit (gray)` red,
+  77 passed, 1 failed. Both restored, both green.
+
+Open: the one warning left is `-Wstringop-truncation` at `gguf.c:136`, and it names a
+real boundary. `gguf_open` copies a metadata key into a 128-byte field, so a key of 128 or
+more bytes comes back cut to 127 and can collide with another; a tensor name of 128 or more
+bytes goes through `read_string` and comes back empty. `gguf_write` refuses such keys, so
+notorch's own files never hit it; a foreign GGUF can. The fix is a refusal or a longer field,
+a change of what the reader accepts, and gets its own entry.
+
 ## 2026-12-22 — CI runs `make test` on three machines; `nt_image_load_mem` gets a test
 
 Hand: Claude, branch `claude/ci-make-test`, based on `728804a` (v5.1.0).

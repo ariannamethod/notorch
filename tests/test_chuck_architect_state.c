@@ -168,8 +168,8 @@ static int test_hostile_lives(void) {
     char directory[NT_TMP_MAX]; nt_test_tmp(directory, sizeof directory, "notorch-architect-state-XXXXXX");
     CHECK(mkdtemp(directory), "create temporary life directory");
     char original[256], forged[256];
-    snprintf(original, sizeof original, "%s/original.bin", directory);
-    snprintf(forged, sizeof forged, "%s/forged.bin", directory);
+    nt_test_fmt(original, sizeof original, "%s/original.bin", directory);
+    nt_test_fmt(forged, sizeof forged, "%s/forged.bin", directory);
     nt_chuck_architect pending, resident;
     CHECK(pending_life(&pending), "execute a real pending training action");
     CHECK(nt_chuck_architect_save(&pending, original) == 0, "save pending life");

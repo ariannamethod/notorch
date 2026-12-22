@@ -7990,7 +7990,7 @@ static void nt_q6_k_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
     (void)asum;                                  /* no bias term to lift for this format */
     int nb = k / 256;
     const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(3),
-                  b32 = _mm256_set1_epi8(32), ones = _mm256_set1_epi16(1);
+                  b32 = _mm256_set1_epi8(32);
     /* Group g of a 128-value half spans sub-scales 2g and 2g+1 of that half: the low lane
      * takes int16 lane 2g, the high lane 2g+1, both by shuffle from the widened scales. */
     __m256i smask[4];
@@ -8164,8 +8164,8 @@ typedef struct {
      * experts out of sixty-four and cannot make them adjacent without copying them, so this
      * is how eight separate matrices become one fan-out. NULL for an ordinary dispatch. */
     const uint8_t *const *slices; int rows_each;
-    /* Last, and set by name only: every other field is filled positionally at the gathered
-     * dispatch below, so anything inserted above it silently lands in the wrong slot. When
+    /* Last, and set by name only. Every dispatch now fills this struct by name, so a field
+     * inserted anywhere lands where it is named. When
      * fnn is set the dispatch is a batched matmul — fnn runs instead of fn, m and n are its
      * two extra dimensions, and slices stays NULL. */
     nt_qmmrows_i8_fn fnn; int m, n;
@@ -8397,8 +8397,8 @@ int nt_pool_for(nt_pool_fn fn, void *ctx, int n_items) {
 static void nt_q4_k_rows_i8(float *out, const uint8_t *W, const int8_t *qa,
                             const float *da, const int32_t *asum,
                             int r0, int r1, int k) {
-    int nb = k / 256, nsub = k / 32;
-    const __m256i m4 = _mm256_set1_epi8(0x0F), ones = _mm256_set1_epi16(1);
+    int nb = k / 256;
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
     for (int row = r0; row < r1; row++) {
         const uint8_t *rb = W + (long)row * nb * 144;
         __m256 accv = _mm256_setzero_ps();
@@ -8787,7 +8787,8 @@ int nt_qmatvec_i8_gather(float *out, const uint8_t *const *slices, int n_slices,
     for (int t = 0; t < nt; t++) {
         int r0 = t * per, r1 = (long)(r0 + per) > total ? (int)total : r0 + per;
         if (r0 >= total) break;
-        jobs[t] = (nt_qjob_i8){ fn, out, NULL, qa, da, asum, r0, r1, k, slices, rows_each };
+        jobs[t] = (nt_qjob_i8){ .fn = fn, .out = out, .Wq = NULL, .qa = qa, .da = da, .asum = asum,
+                                .r0 = r0, .r1 = r1, .k = k, .slices = slices, .rows_each = rows_each };
         launched++;
     }
     if (nt_qpool_i8_run(jobs, launched) != 0) {
@@ -9204,7 +9205,7 @@ static void nt_q4_k_rows_i8n(float *out, int m, const uint8_t *W, const int8_t *
                              const float *da, const int32_t *asum,
                              int r0, int r1, int k, int n) {
     int nb = k / 256, nsub = k / 32;
-    const __m256i m4 = _mm256_set1_epi8(0x0F), ones = _mm256_set1_epi16(1);
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
     int tile = nt_qmm_tile(k);
     for (int j0 = 0; j0 < n; j0 += tile) {
         int jn = n - j0; if (jn > tile) jn = tile;

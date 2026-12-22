@@ -41,9 +41,9 @@ static int tokenizer_file(const char *path, const char *arch, int n, int eos) {
 int main(void) {
     char dir[NT_TMP_MAX], model[128], tok[128], sibling[128]; nt_test_tmp(dir, sizeof dir, "nt_cli_model_XXXXXX");
     if (!mkdtemp(dir)) return 1;
-    snprintf(model, sizeof(model), "%s/model.gguf", dir);
-    snprintf(tok, sizeof(tok), "%s/named.gguf", dir);
-    snprintf(sibling, sizeof(sibling), "%s/tokenizer.gguf", dir);
+    nt_test_fmt(model, sizeof(model), "%s/model.gguf", dir);
+    nt_test_fmt(tok, sizeof(tok), "%s/named.gguf", dir);
+    nt_test_fmt(sibling, sizeof(sibling), "%s/tokenizer.gguf", dir);
     gguf_file gf; memset(&gf, 0, sizeof(gf)); strcpy(gf.arch, "qwen35");
     { gguf_writer *w = gguf_write_open(model); CHECK(w && gguf_write_kv_str(w, "general.architecture", "qwen35") == 0 && gguf_write_close(w) == 0, "model without tokenizer written"); }
 
