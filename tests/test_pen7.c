@@ -258,7 +258,7 @@ int main(int argc,char**argv){
         return !!(fixture(a,1,0)||fixture(b,0,0)||fixture(m,.37f,0));
     }
     char dir[NT_TMP_MAX];nt_test_tmp(dir,sizeof dir,"nt_pen7_XXXXXX");if(!mkdtemp(dir))return 1;
-    char a[128],b[128],m[128],bad[128];snprintf(a,sizeof(a),"%s/a.gguf",dir);snprintf(b,sizeof(b),"%s/b.gguf",dir);snprintf(m,sizeof(m),"%s/m.gguf",dir);snprintf(bad,sizeof(bad),"%s/bad.gguf",dir);
+    char a[128],b[128],m[128],bad[128];nt_test_fmt(a,sizeof(a),"%s/a.gguf",dir);nt_test_fmt(b,sizeof(b),"%s/b.gguf",dir);nt_test_fmt(m,sizeof(m),"%s/m.gguf",dir);nt_test_fmt(bad,sizeof(bad),"%s/bad.gguf",dir);
     small(a,b,m,bad);for(int i=1;i<argc;i++)real(argv[i]);
     if(argc==3)real_pair(argv[1],argv[2]);
     unlink(a);unlink(b);unlink(m);unlink(bad);rmdir(dir);

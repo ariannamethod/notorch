@@ -8,8 +8,29 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 #define NT_TMP_MAX 256
+
+/* snprintf that refuses to cut. Every path and command a test builds inside its fixture
+ * directory goes through here: a 140-byte directory in a 128-byte path buffer used to come
+ * back cut at 127 bytes, so model.gguf, named.gguf and tokenizer.gguf in
+ * test_harness_tokenizer became one file and the test went red on a $TMPDIR, not on the
+ * code. A result that does not fit stops the test here, naming the format. */
+#if defined(__GNUC__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static inline char *nt_test_fmt(char *buf, size_t n, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int k = vsnprintf(buf, n, fmt, ap);
+    va_end(ap);
+    if (k < 0 || (size_t)k >= n) {
+        fprintf(stderr, "fixture path or command does not fit %zu bytes: format \"%s\"\n", n, fmt);
+        exit(2);
+    }
+    return buf;
+}
 
 static inline const char *nt_test_tmpdir(void) {
     const char *d = getenv("TMPDIR");

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -863,7 +864,7 @@ int gguf_dequant_row(const gguf_file* gf, int tensor_idx, uint64_t row, float* d
 
 void gguf_print_info(const gguf_file* gf) {
     if (!gf) return;
-    printf("GGUF v%d: %llu tensors, %llu metadata\n", gf->version, gf->n_tensors, gf->n_kv);
+    printf("GGUF v%d: %" PRIu64 " tensors, %" PRIu64 " metadata\n", gf->version, gf->n_tensors, gf->n_kv);
     printf("  arch: %s\n", gf->arch);
     printf("  layers=%d heads=%d kv_heads=%d embed=%d ffn=%d vocab=%d ctx=%d\n",
            gf->n_layers, gf->n_heads, gf->n_kv_heads,
@@ -876,13 +877,13 @@ void gguf_print_info(const gguf_file* gf) {
     for (uint64_t i = 0; i < gf->n_tensors && i < GGUF_MAX_TENSORS; i++) {
         const gguf_tensor_info* ti = &gf->tensors[i];
         const char* dn = ti->dtype <= 14 ? dtype_names[ti->dtype] : "?";
-        printf("  [%2llu] %-40s %s  [", i, ti->name, dn);
+        printf("  [%2" PRIu64 "] %-40s %s  [", i, ti->name, dn);
         for (uint32_t d = 0; d < ti->ndim; d++)
-            printf("%llu%s", ti->shape[d], d < ti->ndim - 1 ? "," : "");
+            printf("%" PRIu64 "%s", ti->shape[d], d < ti->ndim - 1 ? "," : "");
         printf("]\n");
         total_params += ti->n_elements;
     }
-    printf("  total: %llu elements\n", total_params);
+    printf("  total: %" PRIu64 " elements\n", total_params);
 }
 
 // ── Writing ──────────────────────────────────────────────────────────────────

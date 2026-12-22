@@ -93,7 +93,7 @@ int main(void) {
     if (fd < 0) return 1;
     close(fd);
     char bias_path[128];
-    snprintf(bias_path, sizeof(bias_path), "%s_bias", path);
+    nt_test_fmt(bias_path, sizeof(bias_path), "%s_bias", path);
     CHECK(fixture(path, 0) == 0, "write qwen2 fixture");
     gguf_file *gf = gguf_open(path);
     nt_dims dims;

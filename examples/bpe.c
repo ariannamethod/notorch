@@ -516,8 +516,10 @@ static int spm_bpe_encode(const bpe_tokenizer *t, const char *text, int *out, in
             int best_rank = INT_MAX, bi = -1;
             char key[512];
             for (int b = 0; b < ns - 1; b++) {
-                if (strlen(sym[b]) + strlen(sym[b + 1]) + 2 > sizeof(key)) continue;
-                snprintf(key, sizeof(key), "%s %s", sym[b], sym[b + 1]);
+                size_t la = strlen(sym[b]), lb = strlen(sym[b + 1]);
+                if (la + lb + 2 > sizeof(key)) continue;
+                memcpy(key, sym[b], la); key[la] = ' ';
+                memcpy(key + la + 1, sym[b + 1], lb); key[la + 1 + lb] = 0;
                 int r = smap_get(&t->merges, key);
                 if (r >= 0 && r < best_rank) { best_rank = r; bi = b; }
             }

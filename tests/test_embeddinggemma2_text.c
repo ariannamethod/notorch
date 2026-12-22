@@ -165,8 +165,8 @@ int main(int argc, char **argv) {
     if (argc != 1) { fprintf(stderr, "usage: %s [TOKENIZER.gguf ENCODED.jsonl GOLDEN.json FIXTURE_TOKENS.tsv]\n", argv[0]); return 2; }
     char dir[NT_TMP_MAX], path[256], cmd[1024], convert[512], tsv[256]; nt_test_tmp_sh(dir, sizeof dir, "notorch-eg2-text-XXXXXX");
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
-    snprintf(path, sizeof(path), "%s/tokenizer.json", dir);
-    snprintf(convert, sizeof(convert), "./embeddinggemma2_to_gguf --tokenizer '%s' '%s/tok.gguf' >/dev/null 2>&1", path, dir);
+    nt_test_fmt(path, sizeof(path), "%s/tokenizer.json", dir);
+    nt_test_fmt(convert, sizeof(convert), "./embeddinggemma2_to_gguf --tokenizer '%s' '%s/tok.gguf' >/dev/null 2>&1", path, dir);
     write_tokenizer(path, REPEATED_ID);
     CHECK(sh(convert) != 0, "a vocabulary with a repeated ID is refused");
     write_tokenizer(path, NOT_SPECIAL);
@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
     CHECK(sh(convert) == 0, "converter writes the tokenizer GGUF");
     CHECK(sh(convert) != 0, "converter refuses an existing output");
 
-    snprintf(path, sizeof(path), "%s/tok.gguf", dir);
+    nt_test_fmt(path, sizeof(path), "%s/tok.gguf", dir);
     eg2_tokenizer t;
     if (eg2_tokenizer_load(&t, path)) return 1;
     CHECK(bpe_n_vocab(t.bpe) == V && bpe_bos_id(t.bpe) == 2 && t.eos == 1 && t.n_added == 3, "tokenizer loads with its framing");
@@ -205,52 +205,52 @@ int main(int argc, char **argv) {
     CHECK(!strcmp(eg2_prefix("document"), "title: none | text: ") && !eg2_prefix("Document"), "upstream condition names");
     eg2_tokenizer_free(&t);
 
-    snprintf(path, sizeof(path), "%s/model.gguf", dir);
+    nt_test_fmt(path, sizeof(path), "%s/model.gguf", dir);
     write_model(path);
-    snprintf(tsv, sizeof(tsv), "%s/in.tsv", dir);
+    nt_test_fmt(tsv, sizeof(tsv), "%s/in.tsv", dir);
     struct { const char *rows; int ok; } rows[] = {
         {"t1\tabc\nt2\tab c\n", 1}, {"t3\ta\tb\n", 0}, {"t4\tabc\r\n", 0}, {"t5\tab ab ab ab\n", 0}, {"t6\ta\xFF\n", 0},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); i++) {
         put(tsv, rows[i].rows);
-        snprintf(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/out%zu.jsonl' "
+        nt_test_fmt(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/out%zu.jsonl' "
                  "--tokenizer '%s/tok.gguf' --condition none 2>/dev/null", dir, tsv, dir, i, dir);
         CHECK((sh(cmd) == 0) == rows[i].ok, rows[i].ok ? "CLI text mode runs" : "CLI refuses TAB, CR, over-long and lossy rows");
     }
-    snprintf(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/bad.jsonl' --tokenizer '%s/tok.gguf' "
+    nt_test_fmt(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/bad.jsonl' --tokenizer '%s/tok.gguf' "
              "--condition Document 2>/dev/null", dir, tsv, dir, dir);
     CHECK(sh(cmd) != 0, "unknown condition refused");
     put(tsv, "t7\ta<eos>b\n");
-    snprintf(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/literal.jsonl' --tokenizer '%s/tok.gguf' "
+    nt_test_fmt(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/literal.jsonl' --tokenizer '%s/tok.gguf' "
              "--condition none 2>'%s/literal.err'", dir, tsv, dir, dir, dir);
     int literal_rc = sh(cmd);
-    snprintf(path, sizeof(path), "%s/literal.err", dir);
+    nt_test_fmt(path, sizeof(path), "%s/literal.err", dir);
     char *err = nj_load(path, NULL);
     CHECK(literal_rc != 0 && err && strstr(err, "row 1: holds the added-token literal \"<eos>\""), "CLI refuses an added-token literal by name");
     free(err);
     FILE *nul = fopen(tsv, "wb");
     if (!nul || fwrite("t8\tab\0c\n", 1, 8, nul) != 8 || fclose(nul)) { perror(tsv); return 1; }
-    snprintf(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/nul.jsonl' --tokenizer '%s/tok.gguf' "
+    nt_test_fmt(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/nul.jsonl' --tokenizer '%s/tok.gguf' "
              "--condition none 2>'%s/nul.err'", dir, tsv, dir, dir, dir);
     int nul_rc = sh(cmd);
-    snprintf(path, sizeof(path), "%s/nul.err", dir);
+    nt_test_fmt(path, sizeof(path), "%s/nul.err", dir);
     err = nj_load(path, NULL);
     CHECK(nul_rc != 0 && err && strstr(err, "row 1: NUL byte inside the row"), "CLI refuses a NUL byte instead of encoding the prefix");
     free(err);
     nul = fopen(tsv, "wb");
     if (!nul || fwrite("t9\t2 7\0 1\n", 1, 10, nul) != 10 || fclose(nul)) { perror(tsv); return 1; }
-    snprintf(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/nul-ids.jsonl' 2>'%s/nul-ids.err'", dir, tsv, dir, dir);
+    nt_test_fmt(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/nul-ids.jsonl' 2>'%s/nul-ids.err'", dir, tsv, dir, dir);
     nul_rc = sh(cmd);
-    snprintf(path, sizeof(path), "%s/nul-ids.err", dir);
+    nt_test_fmt(path, sizeof(path), "%s/nul-ids.err", dir);
     err = nj_load(path, NULL);
     CHECK(nul_rc != 0 && err && strstr(err, "row 1: NUL byte inside the row"), "ID mode refuses a NUL byte instead of encoding the IDs before it");
     free(err);
     put(tsv, "t1\t2 7 1\n");
     snprintf(cmd, sizeof(cmd), "./embeddinggemma2_encode '%s/model.gguf' '%s' '%s/ids.jsonl' 2>/dev/null", dir, tsv, dir);
     CHECK(sh(cmd) == 0, "CLI ID mode runs");
-    snprintf(path, sizeof(path), "%s/out0.jsonl", dir);
+    nt_test_fmt(path, sizeof(path), "%s/out0.jsonl", dir);
     char *text_out = nj_load(path, NULL);
-    snprintf(path, sizeof(path), "%s/ids.jsonl", dir);
+    nt_test_fmt(path, sizeof(path), "%s/ids.jsonl", dir);
     char *id_out = nj_load(path, NULL);
     char *i1 = text_out ? field(text_out, 0, "input_ids") : NULL, *i2 = text_out ? field(text_out, 1, "input_ids") : NULL;
     char *e1 = text_out ? field(text_out, 0, "embedding") : NULL, *e0 = id_out ? field(id_out, 0, "embedding") : NULL;
@@ -262,7 +262,7 @@ int main(int argc, char **argv) {
                           "out2.jsonl", "out3.jsonl", "out4.jsonl", "literal.jsonl", "literal.err", "nul.jsonl", "nul.err",
                           "nul-ids.jsonl", "nul-ids.err"};
     for (size_t i = 0; i < sizeof(made) / sizeof(*made); i++) {
-        snprintf(path, sizeof(path), "%s/%s", dir, made[i]);
+        nt_test_fmt(path, sizeof(path), "%s/%s", dir, made[i]);
         unlink(path);
     }
     CHECK(rmdir(dir) == 0, "no stray output left behind");

@@ -114,7 +114,8 @@ int main(void) {
         CHECK(nt_arch_llama.forward_embd(m,kv,ids,rows,n,0,logits,NULL)==NT_E_ARG && logits[0]==1234,"nonfinite row refused, logits untouched");
         rows[first]=saved;free(emb);kv_free(kv);
     }
-    if(m)nt_arch_llama.free(m);gguf_close(tg);bpe_free(tok);
+    if(m)nt_arch_llama.free(m);
+    gguf_close(tg);bpe_free(tok);
 
     CHECK(!text_fixture(tpath,"<row_2_col_2>"),"write text fixture without a tile marker");
     tok=bpe_load(tpath);CHECK(tok && nt_smolvlm_prompt(v,&im,tok,smolvlm_instruction,ids,128)<0,"layout refuses a marker the vocabulary lacks");

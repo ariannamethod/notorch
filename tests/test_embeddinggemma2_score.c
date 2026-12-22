@@ -129,11 +129,11 @@ static int gate(const char *npy_dir, const char *baseline_path) {
         return 1;
     }
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
-    snprintf(path, sizeof(path), "%s/q.jsonl", dir);
+    nt_test_fmt(path, sizeof(path), "%s/q.jsonl", dir);
     int ok = !write_jsonl(path, &qi, &qe);
-    snprintf(path, sizeof(path), "%s/d.jsonl", dir);
+    nt_test_fmt(path, sizeof(path), "%s/d.jsonl", dir);
     ok = ok && !write_jsonl(path, &di, &de) && score(dir, "q.jsonl", "d.jsonl", "out.jsonl", "") == 0;
-    snprintf(path, sizeof(path), "%s/out.jsonl", dir);
+    nt_test_fmt(path, sizeof(path), "%s/out.jsonl", dir);
     char *out = ok ? nj_load(path, NULL) : NULL, *base = nj_load(baseline_path, NULL);
     double worst = 0, *s = malloc((size_t)N * sizeof(double));
     char **got = calloc((size_t)N, sizeof(char *)), **want = calloc((size_t)N, sizeof(char *));
@@ -162,7 +162,7 @@ static int gate(const char *npy_dir, const char *baseline_path) {
     printf("score gate: %ld queries x %ld documents, max |score - frozen| = %.3g over %ld pairs, %ld/%ld rankings identical\n",
            Q, N, worst, pairs, rankings, baseline_queries);
     const char *made[] = {"q.jsonl", "d.jsonl", "out.jsonl"};
-    for (int i = 0; i < 3; i++) { snprintf(path, sizeof(path), "%s/%s", dir, made[i]); unlink(path); }
+    for (int i = 0; i < 3; i++) { nt_test_fmt(path, sizeof(path), "%s/%s", dir, made[i]); unlink(path); }
     rmdir(dir);
     free(out); free(base); free(s); free(got); free(want);
     free(qi.buf); free(di.buf); free(qe.buf); free(de.buf); free(sc.buf);
@@ -174,7 +174,7 @@ int main(int argc, char **argv) {
     if (argc != 1) { fprintf(stderr, "usage: %s [NPY_DIR BASELINE.jsonl]\n", argv[0]); return 2; }
     char dir[NT_TMP_MAX], path[256]; nt_test_tmp_sh(dir, sizeof dir, "notorch-eg2-score-XXXXXX");
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
-#define FILE_IN(name, text) do { snprintf(path, sizeof(path), "%s/%s", dir, name); put(path, text); } while (0)
+#define FILE_IN(name, text) do { nt_test_fmt(path, sizeof(path), "%s/%s", dir, name); put(path, text); } while (0)
     FILE_IN("q.jsonl", "{\"id\":\"q1\",\"embedding\":[1,0,0,0]}\n{\"id\":\"q2\",\"tokens\":4,\"embedding\":[0,0.5,0.25,0]}\n");
     FILE_IN("d.jsonl", "{\"id\":\"d3\",\"embedding\":[0.5,0.5,0.5,0.5]}\n{\"id\":\"d2\",\"embedding\":[1,0,0,0]}\n"
                        "{\"id\":\"d1\",\"embedding\":[1,0,0,0]}\n{\"id\":\"d4\",\"embedding\":[0,0.75,0.25,0.5]}\n");
@@ -205,7 +205,7 @@ int main(int argc, char **argv) {
         {"dim.jsonl", 1, {r, 0, 0, 1}, {"d4", "d3", "d1", "d2"}, 4, 1 - r, NAN},     /* d4 is 0.375 untruncated */
     };
     for (size_t i = 0; i < sizeof(want) / sizeof(*want); i++) {
-        snprintf(path, sizeof(path), "%s/%s", dir, want[i].file);
+        nt_test_fmt(path, sizeof(path), "%s/%s", dir, want[i].file);
         char *text = nj_load(path, NULL), *ids[4] = {0};
         const char *p = text;
         for (int k = 0; p && k < want[i].line; k++) if ((p = strchr(p, '\n'))) p++;
@@ -225,7 +225,7 @@ int main(int argc, char **argv) {
     const char *made[] = {"q.jsonl", "d.jsonl", "notf32.jsonl", "encoder.jsonl", "narrow.jsonl", "repeat.jsonl", "zero.jsonl",
                           "full.jsonl", "top.jsonl", "dim.jsonl", "r1.jsonl", "r2.jsonl", "r3.jsonl", "r4.jsonl", "r5.jsonl",
                           "r6.jsonl", "r7.jsonl", "r8.jsonl"};
-    for (size_t i = 0; i < sizeof(made) / sizeof(*made); i++) { snprintf(path, sizeof(path), "%s/%s", dir, made[i]); unlink(path); }
+    for (size_t i = 0; i < sizeof(made) / sizeof(*made); i++) { nt_test_fmt(path, sizeof(path), "%s/%s", dir, made[i]); unlink(path); }
     CHECK(rmdir(dir) == 0, "no stray output left behind");
     if (failures) { fprintf(stderr, "EmbeddingGemma2 score: %d FAILED\n", failures); return 1; }
     puts("EmbeddingGemma2 score: float64 scores, ID tie-break, top-k margins, Matryoshka re-normalization and refusals PASS");

@@ -480,10 +480,10 @@ static int test_resume(void) {
     char directory[NT_TMP_MAX]; nt_test_tmp(directory, sizeof directory, "notorch-architect-test-XXXXXX");
     CHECK(mkdtemp(directory) != NULL, "temporary checkpoint directory");
     char pending_path[256], baseline_path[256], resumed_path[256], bad_path[256];
-    snprintf(pending_path, sizeof pending_path, "%s/pending.bin", directory);
-    snprintf(baseline_path, sizeof baseline_path, "%s/baseline.bin", directory);
-    snprintf(resumed_path, sizeof resumed_path, "%s/resumed.bin", directory);
-    snprintf(bad_path, sizeof bad_path, "%s/bad.bin", directory);
+    nt_test_fmt(pending_path, sizeof pending_path, "%s/pending.bin", directory);
+    nt_test_fmt(baseline_path, sizeof baseline_path, "%s/baseline.bin", directory);
+    nt_test_fmt(resumed_path, sizeof resumed_path, "%s/resumed.bin", directory);
+    nt_test_fmt(bad_path, sizeof bad_path, "%s/bad.bin", directory);
     body_open();
     nt_chuck_architect a, resumed;
     CHECK(learned_init(&a, .6f), "resumable learned life");
