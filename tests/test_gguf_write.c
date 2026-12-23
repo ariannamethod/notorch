@@ -497,10 +497,23 @@ static void check_refusals(void) {
        "a tensor name the reader would drop is refused here instead");
     gguf_write_abort(w);
 
-    w = fresh(path);
-    ok(gguf_write_kv_u32(w, toolong, 1) == -1, "a key the reader would truncate is refused too");
-    gguf_write_abort(w);
     ok(file_size(path) < 0, "nothing of any of that is left on disk");
+
+    /* A key of any length is written and comes back whole: the reader keeps a key past
+     * the inline field beside it. This used to be refused, when the reader cut it. */
+    char longkey[300];
+    memset(longkey, 'k', sizeof(longkey) - 1);
+    longkey[sizeof(longkey) - 1] = 0;
+    longkey[200] = 'Q';
+    w = fresh(path);
+    ok(gguf_write_kv_u32(w, longkey, 42) == 0 && gguf_write_close(w) == 0,
+       "a 299-byte metadata key is written");
+    gguf_file* g = gguf_open_metadata(path);
+    const gguf_kv* kv = g ? gguf_get_kv(g, longkey) : NULL;
+    ok(kv && kv->val.u32 == 42, "and gguf_get_kv finds it by its whole name");
+    ok(kv && strcmp(gguf_kv_key(g, kv), longkey) == 0, "and gguf_kv_key gives it back whole");
+    gguf_close(g);
+    remove(path);
 }
 
 /* ── 6. The fake molequla stage-4 checkpoint ─────────────────────────────────── */

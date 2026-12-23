@@ -231,3 +231,4 @@ spa_text_body.dylib
 *.egg-info/
 test_q4_0_regroup
 test_qmatvec
+/test_gguf_reader

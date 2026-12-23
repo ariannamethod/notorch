@@ -11,6 +11,102 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-23 — GGUF reader: keys of any length, refused names and shapes, files cut short
+
+Hand: Claude (Chrome), branch `claude/gguf-long-names`, based on `190c397`. Astra (GPT,
+Arianna Method) found the first four of these after #234 and had local fixes when her
+session was stopped; none of her diff reached this tree. Each was reproduced here
+independently, and the fixes and the test are this branch's. The reference throughout is
+llama.cpp's own reader, `ggml/src/gguf.cpp` at master on this date.
+
+**What was wrong, measured on `190c397`** with `tests/test_gguf_reader.c`, built against
+that commit's `gguf.c`: 25 checks failed, then the test hung on a 2^60-element array and was
+killed after 120 s.
+- A metadata key of 128-511 bytes was cut to 127 (`strncpy`, the warning #234 left
+  standing): two keys agreeing that far became one, the second unreachable, and the cut
+  prefix answered for both. A key of 512 or more came back empty. The path readers emptied
+  keys past their 512-byte buffer and matched `"general.a\0b"` as `"general.a"`.
+- `read_string` reported success when a string longer than its buffer ran past the end of
+  the file. `gguf_open_metadata` accepted a file cut inside its last metadata string, and
+  `gguf_open` one cut at byte 416 of 864, with no tensors.
+- Tensor-info reads were unchecked: a directory cut short left zeros and carried on.
+  `ndim > 4` read the fifth dimension as the dtype; a shape of 2^32 x 2^32 wrapped
+  `n_elements` to 0; a name of 128 bytes or more came back empty; two tensors could share
+  a name, and the second was unreachable.
+- `skip_value` skipped an array one `fseek` per element, and `fseek` succeeds past the end
+  of a regular file: at 2.0 M fseek/s measured here, a 2^60-byte array would take about
+  18,000 years. An array of arrays recursed once per level, the depth chosen by the file.
+- `gguf_read_str_kv` returned a value of 512 bytes or more as an empty success, and cut a
+  value that did not fit `cap`; `gguf.h` promised long values were readable there.
+  `gguf_read_str_array` emptied elements of 2048 bytes or more.
+
+**What it does now.**
+- Keys are kept whole at any length. Under `GGUF_MAX_NAME` they live in `gguf_kv.key` as
+  before; longer ones in `gguf_file.kv_long_key`, allocated only when a file has one, with
+  `kv.key` left empty so the inline field never holds a prefix. `gguf_get_kv` compares whole
+  keys; new `gguf_kv_key` returns one. The path readers share one walk, `seek_kv`, which
+  compares a key as it streams past, so no key needs a buffer. llama.cpp sets no bound on
+  keys; the writer, which refused long keys because the reader cut them, now writes them.
+- Tensor names of `GGUF_MAX_NAME` bytes or more are refused, not stored elsewhere. This is
+  the answer to "why keep the limit": it is not ours. llama.cpp refuses names of 64 bytes or
+  more (`GGML_MAX_NAME`), so a longer name is a file the reference reader will not load, and
+  holding one would cost every one of 2048 entries, or the struct layout, for files no
+  converter writes. notorch already accepts twice what llama.cpp does.
+- Refused, as llama.cpp refuses them: an empty key, a NUL in a key or a name, two tensors
+  of one name (an 8 KB stack hash, one hash per name), more than four dimensions, a
+  dimension past `INT64_MAX`, an element count past `INT64_MAX`, an array of arrays.
+- Every length is held against what the file has left before it is skipped or allocated.
+  Every tensor-info field is checked. A tensor whose bytes `gguf_type_size` can size and
+  that runs past the end of the file is refused at open; a download cut short used to open
+  and fault later inside a kernel.
+- `gguf_read_str_kv` returns the whole value at any length, or -1 with `out` empty: never
+  a cut value. `gguf_read_str_array` reads each element at its own length.
+
+**ABI.** Every field of `gguf_tensor_info`, `gguf_kv` and `gguf_file` keeps its offset —
+33 offsets and 2 sizes compared against `190c397`, identical. `gguf_file` grows by 8 bytes,
+the one pointer appended at its end. Only `gguf.c` reads it, and only for an entry whose
+inline key is empty, which no struct built by older code has.
+
+Proof, x86_64, two cores, OpenBLAS:
+- `make -k test` exits 0, no FAIL. Unique compiler warnings 1 → 0: the `strncpy` that cut
+  keys is gone.
+- `test_gguf_reader`: 50 passed, 0 failed. It cuts one fixture at each of its 864 shorter
+  lengths, and a second, of an unsized dtype, at every byte of its tensor directory.
+- Broken on purpose, 16 mutations of `gguf.c`, each built and run against the test; the
+  count of failing checks in brackets. Red: long keys ignored by lookup (5), a long string at
+  EOF reported as skipped (2), `skip_bytes` trusting `fseek` (1), a long tensor name emptied
+  as before (2), NUL in a name accepted (1), NUL in a key (1), five dimensions (1), shape
+  overflow (1), duplicate names (1), a tensor past the end of the file (2), the bounds check
+  removed (2), `gguf_read_str_kv` cutting to fit (3), arrays of arrays recursed (1), every
+  tensor-field read unchecked (1), and that with the bounds check also removed — the code as
+  it was (3). Green, and rightly: only the `dtype` read unchecked, because a file cut inside
+  the dtype is also cut before the offset, whose read fails. Before the unsized-dtype sweep
+  was added, "every tensor-field read unchecked" stayed green too: the bounds check caught
+  every cut of an F32 directory, and nothing covered tensors it cannot size.
+- AddressSanitizer, UndefinedBehaviorSanitizer and LeakSanitizer on `test_gguf_reader`,
+  `test_gguf_write`, `test_gguf_keys`, and a file llama.cpp wrote: zero reports.
+- llama.cpp interop through its own `gguf` Python package 0.19.0, both directions. Its writer:
+  two 197-byte keys agreeing on 190 bytes both found whole, a 3450-byte `chat_template` and a
+  3000-byte token read whole, F32 and F16 tensors exact. notorch's writer: a 299-byte key
+  found by `GGUFReader`, value and tensor exact.
+- Speed, a 262144-token vocabulary with scores and token types (6,442,912 bytes), three runs
+  each: a key past the vocabulary 71-86 ms on `190c397`, 8-13 ms now; `gguf_open_metadata`
+  86-90 → 8-12 ms; reading the token array 31-35 → 15-34 ms. The old skip was one `fseek`
+  per scalar element. A first version of this branch held every string against `fstat` and
+  read the token array 2.5-3x slower than `190c397`; the file's remaining length is now
+  taken once per array and counted down, and short strings are read through the stdio buffer.
+
+Open:
+- Duplicate metadata keys are not refused (llama.cpp refuses them). `gguf_write` writes
+  them, so refusing on read could strand files already on devices: the writer refuses
+  first, the reader after.
+- `gguf_open` caches the first `GGUF_MAX_KV` (128) keys; the path readers see all of them.
+- `gguf_write` accepts tensor names of 64-127 bytes, which llama.cpp will not load.
+- `general.alignment` is still not read (gguf.h says so).
+- Under `-O1` with sanitizers, gcc warns `-Walloc-size-larger-than` at `nt_tape_backward`
+  (`notorch.c:1318`, `1369`): an `int` length that may be negative reaches `calloc`.
+  Not in the normal build, and not this change.
+
 ## 2026-12-22 — 67 compiler warnings to 1: dead kernel code, a cut fixture path, a wrong format
 
 Hand: Claude, branch `claude/warnings-cleanup`, based on `b697775`.

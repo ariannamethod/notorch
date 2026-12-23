@@ -1170,6 +1170,11 @@ test_gguf_write: tests/test_gguf_write.c gguf.c notorch.c gguf.h notorch.h $(CHU
 test_gguf_keys: tests/test_gguf_keys.c gguf.c notorch.c gguf.h notorch.h $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o test_gguf_keys tests/test_gguf_keys.c gguf.c notorch.c -lm $(BLAS_LIBS)
 
+# What gguf_open and the path readers accept and refuse at the edges of the format:
+# long keys, long and repeated tensor names, impossible shapes, a file cut at every byte.
+test_gguf_reader: tests/test_gguf_reader.c tests/nt_test_tmp.h gguf.c gguf.h
+	$(CC) $(CFLAGS) -Itests -o test_gguf_reader tests/test_gguf_reader.c gguf.c -lm
+
 gguf_quantize: tools/gguf_quantize.c gguf.c notorch.c gguf.h notorch.h $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o gguf_quantize tools/gguf_quantize.c gguf.c notorch.c -lm $(BLAS_LIBS)
 	@echo "Compiled: gguf_quantize (f32/f16 GGUF -> packed GGUF, $(BLAS_NAME))"
@@ -1263,7 +1268,7 @@ test_affinity: tests/test_affinity.c notorch.c notorch.h $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o test_affinity tests/test_affinity.c notorch.c -lm $(BLAS_LIBS)
 	@echo "Compiled: test_affinity (core selection on mixed-speed machines, $(BLAS_NAME))"
 
-test: notorch_test test_spa_agent test_spa_agent_state test_spa_agent_durability test_bitnet_ops test_chuck_architect test_chuck_actions_edge test_chuck_architect_state test_chuck_architect_scenarios test_chuck_architect_future test_chuck_architect_conditioned test_chuck_architect_durability test_vision test_qpool test_qmatmul test_q4_0_regroup test_qmatvec test_quantize test_gguf_write test_gguf_keys test_qmatvec_leak test_affinity test_plan_race test_wt_expert test_qgather test_f16_matvec test_q8_0_rows test_conv1d test_logmel test_residual test_multi_decode test_gemma3 test_smollm_tokenizer
+test: notorch_test test_spa_agent test_spa_agent_state test_spa_agent_durability test_bitnet_ops test_chuck_architect test_chuck_actions_edge test_chuck_architect_state test_chuck_architect_scenarios test_chuck_architect_future test_chuck_architect_conditioned test_chuck_architect_durability test_vision test_qpool test_qmatmul test_q4_0_regroup test_qmatvec test_quantize test_gguf_write test_gguf_keys test_gguf_reader test_qmatvec_leak test_affinity test_plan_race test_wt_expert test_qgather test_f16_matvec test_q8_0_rows test_conv1d test_logmel test_residual test_multi_decode test_gemma3 test_smollm_tokenizer
 	./test_pen7
 	./test_pen7_faults
 	./test_penelope
@@ -1307,6 +1312,7 @@ test: notorch_test test_spa_agent test_spa_agent_state test_spa_agent_durability
 	./test_gguf_write rss19
 	./test_gguf_write rss91
 	./test_gguf_keys
+	./test_gguf_reader
 	./test_qmatvec_leak
 	./test_affinity
 	NT_QMV_BIG_ONLY=0 ./test_affinity off
