@@ -36,10 +36,12 @@ byte. ` —` encodes natively as 1892, the ID JOVOVICH inserted by hand around t
 converts a fixture vocabulary `a, Ã, ©, Ã©` with Qwen3's regex and requires `aé` → `0 3`.
 With the converter reverted to `qwen35-ascii` it fails (rc 1); restored, it passes.
 
-**Not claimed.** Equality with the official `tokenizers` IDs on Unicode for OneJev's own
-vocabulary: the split is the one checked on Qwen3-Embedding, the merges are the vocabulary's
-own, and no reference run over this vocabulary exists yet. Files converted earlier keep
-`qwen35-ascii` and keep refusing until they are converted again.
+**Reference.** On polygon, `tokenizers 0.22.2` loading OneJev's tokenizer.json (sha256
+`b6d27c11…`) and encoding the same 1090 texts with `add_special_tokens=False` gives the IDs
+notorch gives with the new file on every text: 730 ASCII and 360 non-ASCII, 3,682,348 tokens.
+The pinned `qwen35-ascii` file disagrees with that reference on exactly the 360 non-ASCII
+texts. Files converted earlier keep `qwen35-ascii` and keep refusing until they are converted
+again.
 
 ## 2026-12-23 — The Python binding gets `path` back, frees what `dequant()` allocates, and its gate joins `make test`
 
