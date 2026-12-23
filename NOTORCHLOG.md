@@ -43,6 +43,13 @@ The pinned `qwen35-ascii` file disagrees with that reference on exactly the 360 
 texts. Files converted earlier keep `qwen35-ascii` and keep refusing until they are converted
 again.
 
+**End of generation.** Codex review on #236 found that `bpe_is_eog` knew `<|im_end|>` and
+`<|endoftext|>` only for `qwen35` and `qwen35-ascii`, so a Qwen3.5-family file converted to
+`qwen3` would generate past both through `harness/main.c`. `qwen3` now stops on the same two
+tokens. `tests/test_qwen35_text.c` runs its ASCII cases, the end-of-generation check among
+them, over a `qwen3` fixture too, plus a + patah split as two pieces: red before the fix
+(`end of turn and of text, nothing else`), 79 checks 0 failures after; `make test` ALL PASS.
+
 ## 2026-12-23 — The Python binding gets `path` back, frees what `dequant()` allocates, and its gate joins `make test`
 
 Hand: Claude (Chrome), branch `claude/gguf-long-names`, picking up the work Astra (GPT,
