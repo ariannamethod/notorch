@@ -204,10 +204,11 @@ libnotorch_gpu.a: $(PEN7_LIB_OBJ) notorch.c notorch.h gguf.c gguf.h notorch_cuda
 # The binding is ctypes over the shared library: no numpy, no build step. What
 # can silently go wrong is the struct layout, so the gate compares every offset
 # ctypes believes in against what the C compiler actually produced.
-test_python: shared
-	$(CC) -O2 -I. tests/gguf_layout.c -o /tmp/gguf_layout
-	/tmp/gguf_layout > /tmp/gguf_layout.txt
-	python3 python/test_binding.py /tmp/gguf_layout.txt $(MODEL)
+test_python: shared gguf_layout
+	./gguf_layout | NOTORCH_LIB=./libnotorch.$(SOEXT) python3 python/test_binding.py - $(MODEL)
+
+gguf_layout: tests/gguf_layout.c gguf.h
+	$(CC) -O2 -I. tests/gguf_layout.c -o gguf_layout
 
 .PHONY: test_spa_python
 test_spa_python: shared libnotorch.a
@@ -1174,6 +1175,9 @@ test_gguf_keys: tests/test_gguf_keys.c gguf.c notorch.c gguf.h notorch.h $(CHUCK
 # long keys, long and repeated tensor names, impossible shapes, a file cut at every byte.
 test_gguf_reader: tests/test_gguf_reader.c tests/nt_test_tmp.h gguf.c gguf.h
 	$(CC) $(CFLAGS) -Itests -o test_gguf_reader tests/test_gguf_reader.c gguf.c -lm
+
+# The Python binding against the C layout, a fixture read back, and dequant freeing its buffer.
+test: test_python
 
 gguf_quantize: tools/gguf_quantize.c gguf.c notorch.c gguf.h notorch.h $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o gguf_quantize tools/gguf_quantize.c gguf.c notorch.c -lm $(BLAS_LIBS)

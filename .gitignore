@@ -232,3 +232,4 @@ spa_text_body.dylib
 test_q4_0_regroup
 test_qmatvec
 /test_gguf_reader
+/gguf_layout

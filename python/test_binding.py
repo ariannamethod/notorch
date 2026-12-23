@@ -1,18 +1,24 @@
 """test_binding.py — the binding must describe the library, not resemble it.
 
-Two gates. First, every struct offset ctypes believes in is compared against
-what the C compiler actually laid out (tests/gguf_layout.c prints it): a
-Structure whose fields have drifted reads its neighbours and reports them as
-data, which is the kind of wrong that looks right. Second, values read through
-the binding are compared against the same values read by a C program.
+Three gates. First, the struct layouts: tests/gguf_layout.c prints every field of
+every struct the binding mirrors, and the two field lists must be the same list —
+a field missing on either side is a failure by name, not a size that happens to
+differ — before every offset and size is compared: a Structure whose fields have
+drifted reads its neighbours and reports them as data, which is the kind of wrong
+that looks right. Second, a GGUF this script writes itself is read back through the
+binding, so the value gates run without a model. Third, the same with a real model
+when one is given.
 
-    cc -O2 -I. tests/gguf_layout.c -o /tmp/gguf_layout && /tmp/gguf_layout > /tmp/layout.txt
-    python3 python/test_binding.py /tmp/layout.txt [model.gguf]
+    make test_python                      # part of make test
+    ./gguf_layout | python3 python/test_binding.py - [model.gguf]
 """
 
 import ctypes
 import os
+import resource
+import struct
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from notorch import GGUF_TYPES, Notorch, _GGUFFile, _KV, _TensorInfo  # noqa: E402
@@ -28,35 +34,106 @@ def check(name, got, want):
 
 
 layout_path = sys.argv[1] if len(sys.argv) > 1 else None
-if not layout_path or not os.path.exists(layout_path):
-    print("usage: test_binding.py layout.txt [model.gguf]")
-    print("  layout.txt comes from tests/gguf_layout.c — see the docstring")
+if not layout_path or (layout_path != "-" and not os.path.exists(layout_path)):
+    print("usage: test_binding.py layout.txt|- [model.gguf]")
+    print("  the layout comes from tests/gguf_layout.c — see the docstring")
     sys.exit(2)
 
 want = {}
-for line in open(layout_path):
-    key, value = line.rsplit(" ", 1)
-    want[key.strip()] = int(value)
+for line in (sys.stdin if layout_path == "-" else open(layout_path)):
+    if line.strip():
+        key, value = line.rsplit(" ", 1)
+        want[key.strip()] = int(value)
 
-off = lambda s, f: getattr(s, f).offset  # noqa: E731
-
-check("sizeof tensor_info", ctypes.sizeof(_TensorInfo), want["tensor_info"])
-for field in ("name", "ndim", "shape", "dtype", "offset", "n_elements"):
-    check(f"tensor_info.{field}", off(_TensorInfo, field), want[f"tensor_info.{field}"])
-check("sizeof kv", ctypes.sizeof(_KV), want["kv"])
-for field in ("type", "val"):
-    check(f"kv.{field}", off(_KV, field), want[f"kv.{field}"])
-check("sizeof file", ctypes.sizeof(_GGUFFile), want["file"])
-for field in ("n_tensors", "kv", "tensors", "data", "data_size", "n_layers",
-              "rope_freq_base", "arch"):
-    check(f"file.{field}", off(_GGUFFile, field), want[f"file.{field}"])
+for label, cls in (("tensor_info", _TensorInfo), ("kv", _KV), ("file", _GGUFFile)):
+    c_fields = [k.split(".", 1)[1] for k in want if k.startswith(label + ".")]
+    py_fields = [f[0] for f in cls._fields_]
+    for f in c_fields:
+        if f not in py_fields:
+            print(f"  {label}.{f}: in the C struct, missing from the binding  FAIL")
+            fails += 1
+    for f in py_fields:
+        if f not in c_fields:
+            print(f"  {label}.{f}: in the binding, not printed by gguf_layout.c  FAIL")
+            fails += 1
+    check(f"sizeof {label}", ctypes.sizeof(cls), want[label])
+    for f in py_fields:
+        if f in c_fields:
+            check(f"{label}.{f}", getattr(cls, f).offset, want[f"{label}.{f}"])
 
 if fails == 0:
-    print("layout  every struct offset matches what the C compiler produced  PASS")
+    n = sum(1 for k in want if "." in k)
+    print(f"layout  {n} fields and 3 sizes match what the C compiler produced  PASS")
+
+
+# ── a GGUF of our own ───────────────────────────────────────────────────────
+
+def write_fixture(path, rows=256, cols=1024):
+    """One F32 tensor, [rows, cols] row-major, value (i % 997) / 1000 at flat index i."""
+    out = bytearray(struct.pack("<IIQQ", 0x46554747, 3, 1, 2))
+    for k, v in ((b"general.architecture", b"llama"),):
+        out += struct.pack("<Q", len(k)) + k + struct.pack("<IQ", 8, len(v)) + v
+    k = b"llama.block_count"
+    out += struct.pack("<Q", len(k)) + k + struct.pack("<II", 4, 3)
+    out += struct.pack("<Q", 1) + b"w" + struct.pack("<IQQIQ", 2, cols, rows, 0, 0)
+    out += bytes((32 - len(out) % 32) % 32)
+    out += struct.pack(f"<{rows * cols}f", *[(i % 997) / 1000 for i in range(rows * cols)])
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+lib_path = os.environ.get("NOTORCH_LIB")
+try:
+    nt = Notorch(lib_path)
+except OSError as e:
+    print(f"  cannot load libnotorch ({e}); run make shared  FAIL")
+    nt = None
+    fails += 1
+
+if nt:
+    fd, fixture = tempfile.mkstemp(suffix=".gguf")
+    os.close(fd)
+    try:
+        write_fixture(fixture)
+        with nt.open(fixture) as g:
+            if g.arch != "llama" or g.n_layers != 3:
+                print(f"  fixture metadata: arch={g.arch!r} L={g.n_layers}  FAIL")
+                fails += 1
+            t = g["w"]
+            if t.shape != (256, 1024) or t.dtype_name != "F32":
+                print(f"  fixture tensor: {t!r}  FAIL")
+                fails += 1
+            full = t.dequant()
+            bad = sum(1 for i in range(0, 256 * 1024, 4099)
+                      if full[i] != struct.unpack("<f", struct.pack("<f", (i % 997) / 1000))[0])
+            row = t.dequant_row(7)
+            bad += sum(1 for i in range(1024) if row[i] != full[7 * 1024 + i])
+            if bad:
+                print(f"  fixture values: {bad} differ  FAIL")
+                fails += 1
+            else:
+                print("values  a GGUF written here reads back through the binding exactly  PASS")
+
+            # gguf_dequant mallocs; Tensor.dequant must free it. Peak RSS is a high-water
+            # mark: a leak raises it by the tensor size per call, a freed buffer is reused.
+            unit = 1 if sys.platform == "darwin" else 1024
+            calls, mib = 64, t.n_elements * 4 / 2**20
+            before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+            for _ in range(calls):
+                t.dequant()
+            grew = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit - before) / 2**20
+            if grew > calls * mib / 4:
+                print(f"  {calls} x dequant of {mib:.0f} MiB raised peak RSS by "
+                      f"{grew:.1f} MiB: the C buffer is not freed  FAIL")
+                fails += 1
+            else:
+                print(f"free    {calls} x dequant of {mib:.0f} MiB raised peak RSS by "
+                      f"{grew:.1f} MiB  PASS")
+    finally:
+        os.remove(fixture)
 
 model = sys.argv[2] if len(sys.argv) > 2 else None
-if model and os.path.exists(model):
-    nt = Notorch()
+if model and os.path.exists(model) and nt:
     with nt.open(model) as g:
         print(f"model   {g!r}")
         if g.n_layers <= 0 or g.embed_dim <= 0 or not g.arch:

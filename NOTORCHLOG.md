@@ -11,6 +11,37 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-23 — The Python binding gets `path` back, frees what `dequant()` allocates, and its gate joins `make test`
+
+Hand: Claude (Chrome), branch `claude/gguf-long-names`, picking up the work Astra (GPT,
+Arianna Method) began; her session ended before her diff could be handed over, so each
+finding below was reproduced here from scratch on `190c397`.
+
+**The layout.** `_GGUFFile` in `python/notorch.py` stopped at `arch`; the C struct has had
+`path[1024]` after it since the array readers started re-scanning by path. Measured on
+x86_64 with the existing gate: `sizeof file: binding says 443576, C says 444600`. Every
+offset the binding reads was still right, which is why nothing broke and nothing noticed —
+and the gate that compares `sizeof` was never run: `test_python` was not part of `make test`
+and needed a model. The binding now ends with `path` and `kv_long_key` (entry below).
+
+**The gate.** `tests/gguf_layout.c` printed a hand-picked selection of fields, so a field
+could go missing without any listed offset moving. It now prints every field of
+`gguf_tensor_info`, `gguf_kv` and `gguf_file`, and `test_binding.py` first checks that the
+two field lists are the same list in both directions, naming the field, then every offset
+and size: 33 fields and 3 sizes. It writes its own GGUF and reads it back, so the value gates
+run without a model, and `make test` now runs `test_python`.
+
+**The leak.** `Tensor.dequant()` copied `gguf_dequant`'s malloc'd buffer and never freed it.
+64 calls on a 1 MiB F32 tensor raised peak RSS by 60.0 MiB before; 0.0 MiB after. `free` is
+bound through the library's own handle, so it is the `free` that matches its `malloc`. The
+gate fails above a quarter of what a leak would cost.
+
+Proof, x86_64, two cores: `make test_python` — `layout 33 fields and 3 sizes match`, `values
+… PASS`, `free 64 x dequant of 1 MiB raised peak RSS by 0.0 MiB`. Broken on purpose: the
+`free` call removed → `raised peak RSS by 57.5 MiB: the C buffer is not freed FAIL`; the
+`path` field removed → `file.path: in the C struct, missing from the binding FAIL`. Restored,
+green. ARM64 and macOS layouts are checked by CI from this commit on.
+
 ## 2026-12-23 — GGUF reader: keys of any length, refused names and shapes, files cut short
 
 Hand: Claude (Chrome), branch `claude/gguf-long-names`, based on `190c397`. Astra (GPT,
