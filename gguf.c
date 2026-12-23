@@ -8,6 +8,8 @@
 #include <inttypes.h>
 #include <math.h>
 #include <unistd.h>
+#include <stdint.h>
+#include <sys/stat.h>
 
 /* Mapping the tensor block instead of reading it. A model is the largest thing
  * this library ever holds, and reading it into a buffer costs twice: the file
@@ -44,29 +46,119 @@ static int read_u32(FILE* f, uint32_t* v) { return fread(v, 4, 1, f) == 1; }
 static int read_u64(FILE* f, uint64_t* v) { return fread(v, 8, 1, f) == 1; }
 static int read_f32(FILE* f, float* v)    { return fread(v, 4, 1, f) == 1; }
 
-static int read_string(FILE* f, char* buf, int max) {
-    uint64_t len;
-    if (!read_u64(f, &len)) return 0;
-    if (len >= (uint64_t)max) {
-        // String too long: read and discard, stopping at EOF so a crafted
-        // huge len can't spin fgetc billions of times past end-of-file.
-        for (uint64_t i = 0; i < len; i++) if (fgetc(f) == EOF) break;
-        buf[0] = 0;
-        return 1;
-    }
-    if (fread(buf, 1, len, f) != len) return 0;
-    buf[len] = 0;
-    return 1;
+/* Bytes between the read position and the end of the file, or -1. Every length in a GGUF
+ * comes from the file itself, so before a length is trusted — to skip, to allocate — it is
+ * held against what is actually left. fseek alone cannot do that: on a regular file it
+ * succeeds past the end, which is how a string that claimed more bytes than the file held
+ * used to come back as success, and how an array of 2^60 one-byte elements used to be
+ * "skipped" one fseek at a time for as long as anyone would wait. */
+static int64_t bytes_left(FILE* f) {
+    struct stat st;
+    long pos = ftell(f);
+    if (pos < 0 || fstat(fileno(f), &st) != 0 || (int64_t)pos > (int64_t)st.st_size) return -1;
+    return (int64_t)st.st_size - (int64_t)pos;
 }
 
-static int skip_value(FILE* f, uint32_t type);
+/* Skip n bytes already known to lie inside the file. A short skip is read through the
+ * stdio buffer instead of seeked: a vocabulary is a quarter of a million short strings, and
+ * a seek or an fstat per entry tripled the time it took to walk one. */
+static int skip_known(FILE* f, uint64_t n) {
+    char tmp[512];
+    if (n <= sizeof(tmp)) return fread(tmp, 1, (size_t)n, f) == n;
+    return fseek(f, (long)n, SEEK_CUR) == 0;
+}
 
+static int skip_bytes(FILE* f, uint64_t n) {
+    int64_t left = bytes_left(f);
+    if (left < 0 || n > (uint64_t)left) return 0;
+    return skip_known(f, n);
+}
+
+/* A GGUF string into buf when it fits, that is when its length is under cap. */
+enum { STR_BAD = 0,     /* the file ends inside it, or the read failed */
+       STR_OK  = 1,     /* read, NUL-terminated */
+       STR_LONG = 2 };  /* whole in the file but cap or longer: skipped, buf left empty —
+                         * whether that is a refusal is the caller's decision, not this one's */
+static int read_string(FILE* f, char* buf, size_t cap) {
+    uint64_t len;
+    buf[0] = 0;
+    if (!read_u64(f, &len)) return STR_BAD;
+    if (len >= (uint64_t)cap) return skip_bytes(f, len) ? STR_LONG : STR_BAD;
+    if (fread(buf, 1, (size_t)len, f) != len) { buf[0] = 0; return STR_BAD; }
+    buf[len] = 0;
+    return STR_OK;
+}
+
+/* The bytes of a string of `len` already-read length, into a fresh allocation of exactly
+ * that size. The caller has held len against what the file has left. */
+static char* read_bytes_known(FILE* f, uint64_t len) {
+    if (len >= (uint64_t)SIZE_MAX) return NULL;
+    char* s = (char*)malloc((size_t)len + 1);
+    if (!s) return NULL;
+    if (fread(s, 1, (size_t)len, f) != len) { free(s); return NULL; }
+    s[len] = 0;
+    return s;
+}
+
+/* The same, checking len against the file first. NULL if the file does not hold it. */
+static char* read_bytes_alloc(FILE* f, uint64_t len) {
+    int64_t left = bytes_left(f);
+    if (left < 0 || len > (uint64_t)left) return NULL;
+    return read_bytes_known(f, len);
+}
+
+/* Read the next key and say whether it is `want`, without keeping it: the bytes are
+ * compared as they go past, so a key of any length needs no buffer the size of the key.
+ * 1 = this is the key, 0 = another key, -1 = unreadable. A key holding a NUL is never
+ * `want`, which is a C string; the 512-byte scan buffer this replaces stopped at the NUL
+ * and called "general.a\0b" "general.a". */
+static int read_key_is(FILE* f, const char* want) {
+    uint64_t len;
+    if (!read_u64(f, &len)) return -1;
+    size_t wl = strlen(want);
+    if (len != (uint64_t)wl) return skip_bytes(f, len) ? 0 : -1;
+    char tmp[256];
+    int same = 1;
+    for (uint64_t done = 0; done < len; ) {
+        size_t k = len - done < sizeof(tmp) ? (size_t)(len - done) : sizeof(tmp);
+        if (fread(tmp, 1, k, f) != k) return -1;
+        if (same && memcmp(tmp, want + done, k)) same = 0;
+        done += k;
+    }
+    return same;
+}
+
+/* Fixed width of a scalar value type, 0 for a string, an array or an undefined type. */
+static uint64_t scalar_size(uint32_t type) {
+    switch (type) {
+        case 0: case 1: case 7: return 1;        // uint8, int8, bool
+        case 2: case 3: return 2;                // uint16, int16
+        case 4: case 5: case 6: return 4;        // uint32, int32, float32
+        case 10: case 11: case 12: return 8;     // uint64, int64, float64
+        default: return 0;
+    }
+}
+
+/* An array is skipped as one span when its elements have a fixed width, and string by
+ * string otherwise, each length checked against the file. An array of arrays is refused,
+ * as llama.cpp refuses it ("invalid GGUF type"): skipping one used to recurse once per
+ * level, with the depth chosen by the file. */
 static int skip_array(FILE* f) {
     uint32_t atype;
     uint64_t alen;
     if (!read_u32(f, &atype) || !read_u64(f, &alen)) return 0;
-    for (uint64_t i = 0; i < alen; i++)
-        if (!skip_value(f, atype)) return 0;
+    uint64_t es = scalar_size(atype);
+    if (es) return alen <= UINT64_MAX / es && skip_bytes(f, alen * es);
+    if (atype != 8) return 0;
+    int64_t left = bytes_left(f);                  /* once; counted down per string */
+    if (left < 0) return 0;
+    for (uint64_t i = 0; i < alen; i++) {
+        uint64_t len;
+        if (left < 8 || !read_u64(f, &len)) return 0;
+        left -= 8;
+        if (len > (uint64_t)left || !skip_known(f, len)) return 0;
+        left -= (int64_t)len;
+    }
     return 1;
 }
 
@@ -76,18 +168,44 @@ static int skip_array(FILE* f) {
  * split.no and split.count as uint16, so each merged file stopped loading at its last
  * metadata key while llama.cpp read it fine. */
 static int skip_value(FILE* f, uint32_t type) {
-    switch (type) {
-        case 0: case 1: case 7: return fseek(f, 1, SEEK_CUR) == 0;   // uint8, int8, bool
-        case 2: case 3: return fseek(f, 2, SEEK_CUR) == 0;           // uint16, int16
-        case 4: case 5: case 6: return fseek(f, 4, SEEK_CUR) == 0;   // uint32, int32, float32
-        case 8: { char buf[4096]; return read_string(f, buf, sizeof(buf)); } // string
-        case 9: return skip_array(f);                                // array
-        case 10: case 11: case 12: return fseek(f, 8, SEEK_CUR) == 0; // uint64, int64, float64
-        default: return 0;
-    }
+    uint64_t es = scalar_size(type);
+    if (es) return skip_bytes(f, es);
+    if (type == 8) { uint64_t len; return read_u64(f, &len) && skip_bytes(f, len); }
+    if (type == 9) return skip_array(f);
+    return 0;
 }
 
 // ── GGUF Open ────────────────────────────────────────────────────────────────
+
+/* The key of kv[i] whole, wherever it is held. */
+static const char* kv_key_at(const gguf_file* gf, int i) {
+    if (gf->kv[i].key[0]) return gf->kv[i].key;
+    if (gf->kv_long_key && gf->kv_long_key[i]) return gf->kv_long_key[i];
+    return "";
+}
+
+static void free_long_keys(gguf_file* gf) {
+    if (!gf->kv_long_key) return;
+    for (int i = 0; i < GGUF_MAX_KV; i++) free(gf->kv_long_key[i]);
+    free(gf->kv_long_key);
+    gf->kv_long_key = NULL;
+}
+
+/* Everything gguf_open allocates before the tensor bytes, for its own failure paths. */
+static gguf_file* open_fail(FILE* f, gguf_file* gf) {
+    if (f) fclose(f);
+    if (gf) { free_long_keys(gf); free(gf); }
+    return NULL;
+}
+
+/* A short, printable form of a name for an error message: the first 64 bytes. */
+#define SHOWN(s) 64, (s)
+
+static uint32_t fnv1a(const char* s) {
+    uint32_t h = 2166136261u;
+    while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+    return h;
+}
 
 static gguf_file* open_gguf(const char* path, int metadata_only) {
     FILE* f = fopen(path, "rb");
@@ -111,7 +229,7 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
 
     if (!read_u32(f, &gf->version) || !read_u64(f, &gf->n_tensors) || !read_u64(f, &gf->n_kv)) {
         fprintf(stderr, "gguf: truncated header (%s)\n", path);
-        fclose(f); free(gf); return NULL;
+        return open_fail(f, gf);
     }
 
     // The tensor-info table is fixed-size. With more tensors than it holds, the
@@ -120,20 +238,59 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
     if (!metadata_only && gf->n_tensors > GGUF_MAX_TENSORS) {
         fprintf(stderr, "gguf: %llu tensors exceeds GGUF_MAX_TENSORS=%d (%s); refusing to load\n",
                 (unsigned long long)gf->n_tensors, GGUF_MAX_TENSORS, path);
-        fclose(f); free(gf); return NULL;
+        return open_fail(f, gf);
     }
 
-    // Parse metadata
+    /* Parse metadata. A key shorter than GGUF_MAX_NAME — every key llama.cpp's converters
+     * write, and every key notorch looks up — lives in kv[i].key as it always has. A longer
+     * one is legal GGUF (llama.cpp sets no bound on keys) and used to be cut to 127 bytes,
+     * where two keys that agreed that far became one and the second was unreachable; it now
+     * goes whole into kv_long_key, allocated the first time such a key appears, and kv[i].key
+     * is left empty so that nothing reading the inline field can mistake a prefix for it. */
     gf->n_kv_parsed = 0;
     for (uint64_t i = 0; i < gf->n_kv; i++) {
-        char key[512] = {0};
+        char key[GGUF_MAX_NAME];
+        char* long_key = NULL;
+        uint64_t klen = 0;
         uint32_t vtype = 0;
-        int ok = read_string(f, key, sizeof(key)) && read_u32(f, &vtype);
+        key[0] = 0;
+        int ok = read_u64(f, &klen);
+        if (ok && klen < GGUF_MAX_NAME) {
+            ok = fread(key, 1, (size_t)klen, f) == klen;
+            key[ok ? klen : 0] = 0;
+        } else if (ok) {
+            ok = (long_key = read_bytes_alloc(f, klen)) != NULL;
+        }
+        const char* shown = long_key ? long_key : key;
+        if (!ok) {
+            fprintf(stderr, "gguf: metadata key %llu cut short in %s\n", (unsigned long long)i, path);
+            return open_fail(f, gf);
+        }
+        /* An empty key and a key with a NUL inside are refused, as llama.cpp refuses them: the
+         * first matches nothing anyone can ask for, the second would answer to its prefix. */
+        if (klen == 0 || memchr(shown, 0, (size_t)klen)) {
+            fprintf(stderr, "gguf: metadata key %llu is empty or holds a NUL byte (%s)\n",
+                    (unsigned long long)i, path);
+            free(long_key);
+            return open_fail(f, gf);
+        }
+        ok = read_u32(f, &vtype);
 
         // Store simple types, skip arrays
         if (ok && gf->n_kv_parsed < GGUF_MAX_KV) {
             gguf_kv* kv = &gf->kv[gf->n_kv_parsed];
-            strncpy(kv->key, key, GGUF_MAX_NAME - 1);
+            if (long_key) {
+                if (!gf->kv_long_key &&
+                    !(gf->kv_long_key = (char**)calloc(GGUF_MAX_KV, sizeof(char*)))) {
+                    free(long_key);
+                    return open_fail(f, gf);
+                }
+                gf->kv_long_key[gf->n_kv_parsed] = long_key;
+                long_key = NULL;
+                kv->key[0] = 0;
+            } else {
+                memcpy(kv->key, key, (size_t)klen + 1);
+            }
             kv->type = vtype;
             /* The small integers are kept widened in the member of their signedness;
              * the stored type is the file's, so a reader that checks it is not misled. */
@@ -146,7 +303,9 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
                 case 5: { int32_t v; ok = fread(&v, 4, 1, f) == 1; kv->val.i32 = v; break; }
                 case 6: ok = read_f32(f, &kv->val.f32); break;
                 case 7: { uint8_t v; ok = fread(&v, 1, 1, f) == 1; kv->val.b = v; break; }
-                case 8: ok = read_string(f, kv->val.str, sizeof(kv->val.str)); break;
+                /* A value of 256 bytes or more stays present with type 8 and an empty cached
+                 * value, as gguf.h says; it is still checked to be whole in the file. */
+                case 8: ok = read_string(f, kv->val.str, sizeof(kv->val.str)) != STR_BAD; break;
                 case 10: case 11: case 12: ok = read_u64(f, &kv->val.u64); break;
                 /* Retain array presence/type even though its values are read separately.
                  * An architecture must distinguish an unsupported array from an absent key. */
@@ -157,10 +316,12 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
             ok = skip_value(f, vtype);
         }
         if (!ok) {
-            fprintf(stderr, "gguf: unreadable metadata value %llu ('%s', type %u) in %s\n",
-                    (unsigned long long)i, key, vtype, path);
-            fclose(f); free(gf); return NULL;
+            fprintf(stderr, "gguf: unreadable metadata value %llu ('%.*s', type %u) in %s\n",
+                    (unsigned long long)i, SHOWN(shown), vtype, path);
+            free(long_key);
+            return open_fail(f, gf);
         }
+        free(long_key);
     }
 
     /* Where the key-value section ends is where a rewriter has to resume: the metadata can
@@ -171,25 +332,26 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
     // Extract architecture params
     for (int i = 0; i < gf->n_kv_parsed; i++) {
         gguf_kv* kv = &gf->kv[i];
-        if (strcmp(kv->key, "general.architecture") == 0)
+        const char* key = kv_key_at(gf, i);
+        if (strcmp(key, "general.architecture") == 0)
             strncpy(gf->arch, kv->val.str, sizeof(gf->arch) - 1);
-        else if (strstr(kv->key, ".block_count"))
+        else if (strstr(key, ".block_count"))
             gf->n_layers = kv->val.u32;
-        else if (strstr(kv->key, ".attention.head_count") && !strstr(kv->key, "kv"))
+        else if (strstr(key, ".attention.head_count") && !strstr(key, "kv"))
             gf->n_heads = kv->val.u32;
-        else if (strstr(kv->key, ".attention.head_count_kv"))
+        else if (strstr(key, ".attention.head_count_kv"))
             gf->n_kv_heads = kv->val.u32;
-        else if (strstr(kv->key, ".embedding_length"))
+        else if (strstr(key, ".embedding_length"))
             gf->embed_dim = kv->val.u32;
-        else if (strstr(kv->key, ".feed_forward_length"))
+        else if (strstr(key, ".feed_forward_length"))
             gf->ffn_dim = kv->val.u32;
-        else if (strstr(kv->key, ".vocab_size"))
+        else if (strstr(key, ".vocab_size"))
             gf->vocab_size = kv->val.u32;
-        else if (strstr(kv->key, ".context_length"))
+        else if (strstr(key, ".context_length"))
             gf->ctx_len = kv->val.u32;
-        else if (strstr(kv->key, ".rope.freq_base"))
+        else if (strstr(key, ".rope.freq_base"))
             gf->rope_freq_base = kv->val.f32;
-        else if (strstr(kv->key, "rms_epsilon"))
+        else if (strstr(key, "rms_epsilon"))
             gf->rms_eps = kv->val.f32;
     }
     if (gf->n_kv_heads == 0) gf->n_kv_heads = gf->n_heads;
@@ -198,18 +360,61 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
 
     if (metadata_only) { fclose(f); return gf; }
 
-    // Parse tensor infos
-    for (uint64_t i = 0; i < gf->n_tensors && i < GGUF_MAX_TENSORS; i++) {
+    /* Parse tensor infos. Every field is checked; a directory cut short used to leave the
+     * rest of a tensor zeroed and carry on, and a file cut inside its last metadata string
+     * opened with no tensors at all. A name is refused at GGUF_MAX_NAME bytes or more rather
+     * than kept anywhere else: llama.cpp's own reader refuses names of GGML_MAX_NAME = 64
+     * bytes or more, so a longer name is a file the rest of the ecosystem will not load, and
+     * holding it would cost every tensor entry for files nobody writes. It used to come back
+     * empty. More than four dimensions are refused (the fifth was read as the dtype), and so
+     * is a shape whose element count does not fit int64 — llama.cpp's bounds, both. */
+    for (uint64_t i = 0; i < gf->n_tensors; i++) {
         gguf_tensor_info* ti = &gf->tensors[i];
-        read_string(f, ti->name, GGUF_MAX_NAME);
-        read_u32(f, &ti->ndim);
-        ti->n_elements = 1;
-        for (uint32_t d = 0; d < ti->ndim && d < 4; d++) {
-            read_u64(f, &ti->shape[d]);
-            ti->n_elements *= ti->shape[d];
+        uint64_t nlen;
+        const char* why = NULL;
+        if (!read_u64(f, &nlen)) why = "cut short at its name";
+        else if (nlen >= GGUF_MAX_NAME) why = "name is GGUF_MAX_NAME bytes or longer (llama.cpp refuses 64 or more)";
+        else if (fread(ti->name, 1, (size_t)nlen, f) != nlen) why = "cut short inside its name";
+        else if ((ti->name[nlen] = 0, memchr(ti->name, 0, (size_t)nlen))) why = "name holds a NUL byte";
+        else if (!read_u32(f, &ti->ndim)) why = "cut short at its dimension count";
+        else if (ti->ndim > 4) why = "has more than four dimensions";
+        if (!why) {
+            ti->n_elements = 1;
+            for (uint32_t d = 0; d < ti->ndim && !why; d++) {
+                if (!read_u64(f, &ti->shape[d])) why = "cut short inside its shape";
+                else if (ti->shape[d] > (uint64_t)INT64_MAX) why = "has a dimension past INT64_MAX";
+                else if (ti->shape[d] && ti->n_elements > (uint64_t)INT64_MAX / ti->shape[d])
+                    why = "has more elements than int64 holds";
+                else ti->n_elements *= ti->shape[d];
+            }
         }
-        read_u32(f, &ti->dtype);
-        read_u64(f, &ti->offset);
+        if (!why && !read_u32(f, &ti->dtype)) why = "cut short at its type";
+        if (!why && !read_u64(f, &ti->offset)) why = "cut short at its offset";
+        if (why) {
+            fprintf(stderr, "gguf: tensor %llu ('%.*s') %s (%s)\n",
+                    (unsigned long long)i, SHOWN(ti->name), why, path);
+            return open_fail(f, gf);
+        }
+    }
+
+    /* Two tensors with one name are refused, as llama.cpp and gguf_write refuse them: the
+     * lookup is linear and would answer with the first forever. An open-addressed table of
+     * tensor indices on the stack, at most half full, so a 2048-tensor file costs 8 KB of
+     * stack and one hash per name rather than two million comparisons. */
+    {
+        enum { SLOTS = 2 * GGUF_MAX_TENSORS };
+        uint16_t slot[SLOTS];
+        memset(slot, 0, sizeof(slot));
+        for (uint64_t i = 0; i < gf->n_tensors; i++) {
+            uint32_t h = fnv1a(gf->tensors[i].name) & (SLOTS - 1);
+            for (; slot[h]; h = (h + 1) & (SLOTS - 1))
+                if (strcmp(gf->tensors[slot[h] - 1].name, gf->tensors[i].name) == 0) {
+                    fprintf(stderr, "gguf: tensors %u and %llu are both named '%.*s' (%s)\n",
+                            slot[h] - 1u, (unsigned long long)i, SHOWN(gf->tensors[i].name), path);
+                    return open_fail(f, gf);
+                }
+            slot[h] = (uint16_t)(i + 1);
+        }
     }
 
     // Data section starts at aligned offset after tensor infos
@@ -221,9 +426,25 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
     long fsize = ftell(f);
     if (fsize < 0 || gf->data_offset > (uint64_t)fsize) {
         fprintf(stderr, "gguf: truncated before tensor data (%s)\n", path);
-        fclose(f); free(gf); return NULL;
+        return open_fail(f, gf);
     }
     long data_size = fsize - (long)gf->data_offset;
+
+    /* Every tensor whose size this library knows has to lie inside the file. A download cut
+     * short used to open and fault later, inside whichever kernel first touched the missing
+     * pages; it is refused here instead. A dtype gguf_type_size cannot size is left to the
+     * reader of that tensor, as before. */
+    for (uint64_t i = 0; i < gf->n_tensors; i++) {
+        const gguf_tensor_info* ti = &gf->tensors[i];
+        uint64_t nb = gguf_type_size(ti->dtype, ti->n_elements);
+        if (nb && (ti->offset > (uint64_t)data_size || nb > (uint64_t)data_size - ti->offset)) {
+            fprintf(stderr, "gguf: tensor '%.*s' runs past the end of the file "
+                    "(offset %llu + %llu bytes, %ld bytes of data) (%s)\n",
+                    SHOWN(ti->name), (unsigned long long)ti->offset, (unsigned long long)nb,
+                    data_size, path);
+            return open_fail(f, gf);
+        }
+    }
     size_t pg = (size_t)getpagesize();
     gf->data = NULL;
     gf->map_base = NULL;
@@ -270,12 +491,13 @@ static gguf_file* open_gguf(const char* path, int metadata_only) {
     // block so the Metal backend can wrap it as one zero-copy NoCopy MTLBuffer
     // (resident weights). free() stays valid.
     size_t alloc = ((size_t)data_size + pg - 1) & ~(pg - 1);
-    if (posix_memalign((void**)&gf->data, pg, alloc) != 0 || !gf->data) { fclose(f); free(gf); return NULL; }
+    if (posix_memalign((void**)&gf->data, pg, alloc) != 0 || !gf->data) return open_fail(f, gf);
     gf->data_size = (uint64_t)alloc;
     fseek(f, gf->data_offset, SEEK_SET);
     if (fread(gf->data, 1, (size_t)data_size, f) != (size_t)data_size) {
         fprintf(stderr, "gguf: short read of tensor data (%s)\n", path);
-        fclose(f); free(gf->data); free(gf); return NULL;
+        free(gf->data);
+        return open_fail(f, gf);
     }
     fclose(f);
 
@@ -297,6 +519,7 @@ void gguf_close(gguf_file* gf) {
     else
 #endif
     free(gf->data);
+    free_long_keys(gf);
     free(gf);
 }
 
@@ -308,9 +531,39 @@ int gguf_find_tensor(const gguf_file* gf, const char* name) {
 }
 
 const gguf_kv* gguf_get_kv(const gguf_file* gf, const char* key) {
-    if (!gf || !key) return NULL;
+    if (!gf || !key || !*key) return NULL;
     for (int i = 0; i < gf->n_kv_parsed; i++)
-        if (strcmp(gf->kv[i].key, key) == 0) return &gf->kv[i];
+        if (strcmp(kv_key_at(gf, i), key) == 0) return &gf->kv[i];
+    return NULL;
+}
+
+const char* gguf_kv_key(const gguf_file* gf, const gguf_kv* kv) {
+    if (!gf || !kv || kv < gf->kv || kv >= gf->kv + gf->n_kv_parsed) return NULL;
+    return kv_key_at(gf, (int)(kv - gf->kv));
+}
+
+/* Open `path` and leave it positioned at the value of `key`, its type in *vtype. NULL if
+ * the file cannot be opened, is not a GGUF, is cut short, or has no such key. The first
+ * key of that name answers, as it does in gguf_get_kv. Every path reader below walks the
+ * metadata through this; each used to carry its own copy of the walk, with a 512-byte key
+ * buffer that emptied a longer key and stopped at a NUL inside one. */
+static FILE* seek_kv(const char* path, const char* key, uint32_t* vtype) {
+    if (!path || !key || !*key) return NULL;
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    uint32_t magic, version;
+    uint64_t n_tensors, n_kv;
+    if (read_u32(f, &magic) && magic == GGUF_MAGIC && read_u32(f, &version) &&
+        read_u64(f, &n_tensors) && read_u64(f, &n_kv)) {
+        for (uint64_t i = 0; i < n_kv; i++) {
+            int hit = read_key_is(f, key);
+            uint32_t t;
+            if (hit < 0 || !read_u32(f, &t)) break;
+            if (hit) { *vtype = t; return f; }
+            if (!skip_value(f, t)) break;
+        }
+    }
+    fclose(f);
     return NULL;
 }
 
@@ -324,29 +577,15 @@ const gguf_kv* gguf_get_kv(const gguf_file* gf, const char* key) {
 int gguf_read_str_kv(const char* path, const char* key, char* out, int cap) {
     if (!out || cap <= 0) return -1;
     out[0] = 0;
-    FILE* f = fopen(path, "rb");
+    uint32_t vtype;
+    FILE* f = seek_kv(path, key, &vtype);
     if (!f) return -1;
-    uint32_t magic;
-    if (!read_u32(f, &magic) || magic != GGUF_MAGIC) { fclose(f); return -1; }
-    uint32_t version; uint64_t n_tensors, n_kv;
-    read_u32(f, &version); read_u64(f, &n_tensors); read_u64(f, &n_kv);
-    int found = -1;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        char k[512] = {0};
-        uint32_t vtype;
-        if (!read_string(f, k, sizeof(k)) || !read_u32(f, &vtype)) break;
-        if (strcmp(k, key) == 0 && vtype == 8) {
-            char buf[512] = {0};
-            if (read_string(f, buf, sizeof(buf))) {
-                snprintf(out, (size_t)cap, "%s", buf);
-                found = 0;
-            }
-            break;
-        }
-        if (!skip_value(f, vtype)) break;
-    }
+    /* Whole or not at all: a value that does not fit `cap` used to come back cut by
+     * snprintf, and one of 512 bytes or more came back empty, both reported as found. */
+    int rc = (vtype == 8 && read_string(f, out, (size_t)cap) == STR_OK) ? 0 : -1;
+    if (rc) out[0] = 0;
     fclose(f);
-    return found;
+    return rc;
 }
 
 /* One integer-ish value by key — u32, i32, bool or u64 — on the same terms as the string
@@ -354,64 +593,44 @@ int gguf_read_str_kv(const char* path, const char* key, char* out, int cap) {
  * to add one, and both are scalars sitting next to a 262144-entry vocabulary. */
 int gguf_read_uint_kv(const char* path, const char* key, uint64_t* out) {
     if (!out) return -1;
-    FILE* f = fopen(path, "rb");
+    uint32_t vtype;
+    FILE* f = seek_kv(path, key, &vtype);
     if (!f) return -1;
-    uint32_t magic;
-    if (!read_u32(f, &magic) || magic != GGUF_MAGIC) { fclose(f); return -1; }
-    uint32_t version; uint64_t n_tensors, n_kv;
-    read_u32(f, &version); read_u64(f, &n_tensors); read_u64(f, &n_kv);
     int found = -1;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        char k[512] = {0};
-        uint32_t vtype;
-        if (!read_string(f, k, sizeof(k)) || !read_u32(f, &vtype)) break;
-        if (strcmp(k, key) == 0) {
-            if (vtype == 4)      { uint32_t v; if (read_u32(f, &v)) { *out = v; found = 0; } }
-            else if (vtype == 5) { int32_t v; if (fread(&v, 4, 1, f) == 1) { *out = (uint64_t)v; found = 0; } }
-            else if (vtype == 7) { uint8_t v; if (fread(&v, 1, 1, f) == 1) { *out = v; found = 0; } }
-            else if (vtype == 10 || vtype == 12) { uint64_t v; if (read_u64(f, &v)) { *out = v; found = 0; } }
-            break;
-        }
-        if (!skip_value(f, vtype)) break;
-    }
+    if (vtype == 4)      { uint32_t v; if (read_u32(f, &v)) { *out = v; found = 0; } }
+    else if (vtype == 5) { int32_t v; if (fread(&v, 4, 1, f) == 1) { *out = (uint64_t)v; found = 0; } }
+    else if (vtype == 7) { uint8_t v; if (fread(&v, 1, 1, f) == 1) { *out = v; found = 0; } }
+    else if (vtype == 10 || vtype == 12) { uint64_t v; if (read_u64(f, &v)) { *out = v; found = 0; } }
     fclose(f);
     return found;
 }
 
+/* Elements are read at their own length, each into an allocation of exactly that size —
+ * the strdup this replaces cost the same allocation per element, and the 2048-byte buffer
+ * in front of it emptied any longer element. */
 char** gguf_read_str_array(const char* path, const char* key, int* out_n) {
     if (out_n) *out_n = 0;
-    FILE* f = fopen(path, "rb");
+    uint32_t vtype, atype;
+    uint64_t alen;
+    FILE* f = seek_kv(path, key, &vtype);
     if (!f) return NULL;
-    uint32_t magic;
-    if (!read_u32(f, &magic) || magic != GGUF_MAGIC) { fclose(f); return NULL; }
-    uint32_t version; uint64_t n_tensors, n_kv;
-    read_u32(f, &version); read_u64(f, &n_tensors); read_u64(f, &n_kv);
     char** result = NULL;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        char k[512] = {0};
-        uint32_t vtype;
-        if (!read_string(f, k, sizeof(k)) || !read_u32(f, &vtype)) break;
-        if (strcmp(k, key) == 0 && vtype == 9) {
-            uint32_t atype; uint64_t alen;
-            if (!read_u32(f, &atype) || !read_u64(f, &alen) || atype != 8) break;
-            if (alen > GGUF_MAX_STR_ARRAY) {
-                fprintf(stderr, "gguf: str-array '%s' len %llu exceeds GGUF_MAX_STR_ARRAY=%u; refusing\n",
-                        key, (unsigned long long)alen, (unsigned)GGUF_MAX_STR_ARRAY);
-                break;
-            }
-            result = (char**)calloc(alen ? alen : 1, sizeof(char*));
-            if (!result) break;
+    if (vtype == 9 && read_u32(f, &atype) && read_u64(f, &alen) && atype == 8) {
+        if (alen > GGUF_MAX_STR_ARRAY) {
+            fprintf(stderr, "gguf: str-array '%s' len %llu exceeds GGUF_MAX_STR_ARRAY=%u; refusing\n",
+                    key, (unsigned long long)alen, (unsigned)GGUF_MAX_STR_ARRAY);
+        } else if ((result = (char**)calloc(alen ? alen : 1, sizeof(char*)))) {
+            int64_t left = bytes_left(f);          /* once; counted down per element */
             uint64_t j = 0;
-            for (; j < alen; j++) {
-                char buf[2048] = {0};
-                if (!read_string(f, buf, sizeof(buf))) break;
-                result[j] = strdup(buf);
-                if (!result[j]) break;
+            for (; left >= 8 && j < alen; j++) {
+                uint64_t len;
+                if (!read_u64(f, &len)) break;
+                left -= 8;
+                if (len > (uint64_t)left || !(result[j] = read_bytes_known(f, len))) break;
+                left -= (int64_t)len;
             }
             if (out_n) *out_n = (int)j;   // actually-read count, not claimed alen
-            break;
         }
-        if (!skip_value(f, vtype)) break;
     }
     fclose(f);
     return result;
@@ -420,44 +639,31 @@ char** gguf_read_str_array(const char* path, const char* key, int* out_n) {
 char** gguf_read_fixed_str_array(const char* path, const char* key, int record_bytes, int* out_n) {
     if (out_n) *out_n = 0;
     if (!path || !key || record_bytes < 1) return NULL;
-    FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    uint32_t magic, version;
-    uint64_t n_tensors, n_kv, count = 0;
+    uint32_t type, element_type;
+    uint64_t count = 0;
     char** result = NULL;
-    if (!read_u32(f, &magic) || magic != GGUF_MAGIC ||
-        !read_u32(f, &version) || !read_u64(f, &n_tensors) || !read_u64(f, &n_kv)) goto fail;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        char k[512] = {0};
-        uint32_t type;
-        if (!read_string(f, k, sizeof(k)) || !read_u32(f, &type)) goto fail;
-        if (strcmp(k, key)) {
-            if (!skip_value(f, type)) goto fail;
-            continue;
-        }
-        uint32_t element_type;
-        if (type != 9 || !read_u32(f, &element_type) || element_type != 8 ||
-            !read_u64(f, &count) || count > GGUF_MAX_STR_ARRAY ||
-            count > SIZE_MAX / sizeof(*result)) goto fail;
-        long start = ftell(f);
-        if (start < 0 || fseek(f, 0, SEEK_END)) goto fail;
-        long end = ftell(f);
-        if (end < start || fseek(f, start, SEEK_SET) ||
-            count > (uint64_t)(end-start) / (8 + (uint64_t)record_bytes)) goto fail;
-        result = calloc(count ? (size_t)count : 1, sizeof(*result));
-        if (!result) goto fail;
-        for (uint64_t j = 0; j < count; j++) {
-            uint64_t length;
-            if (!read_u64(f, &length) || length != (uint64_t)record_bytes) goto fail;
-            result[j] = malloc((size_t)record_bytes + 1);
-            if (!result[j] || fread(result[j], 1, (size_t)record_bytes, f) != (size_t)record_bytes ||
-                memchr(result[j], 0, (size_t)record_bytes)) goto fail;
-            result[j][record_bytes] = 0;
-        }
-        if (out_n) *out_n = (int)count;
-        fclose(f);
-        return result;
+    FILE* f = seek_kv(path, key, &type);
+    if (!f) return NULL;
+    if (type != 9 || !read_u32(f, &element_type) || element_type != 8 ||
+        !read_u64(f, &count) || count > GGUF_MAX_STR_ARRAY ||
+        count > SIZE_MAX / sizeof(*result)) goto fail;
+    {
+        int64_t left = bytes_left(f);
+        if (left < 0 || count > (uint64_t)left / (8 + (uint64_t)record_bytes)) goto fail;
     }
+    result = calloc(count ? (size_t)count : 1, sizeof(*result));
+    if (!result) goto fail;
+    for (uint64_t j = 0; j < count; j++) {
+        uint64_t length;
+        if (!read_u64(f, &length) || length != (uint64_t)record_bytes) goto fail;
+        result[j] = malloc((size_t)record_bytes + 1);
+        if (!result[j] || fread(result[j], 1, (size_t)record_bytes, f) != (size_t)record_bytes ||
+            memchr(result[j], 0, (size_t)record_bytes)) goto fail;
+        result[j][record_bytes] = 0;
+    }
+    if (out_n) *out_n = (int)count;
+    fclose(f);
+    return result;
 fail:
     if (result) for (uint64_t i = 0; i < count; i++) free(result[i]);
     free(result);
@@ -465,107 +671,41 @@ fail:
     return NULL;
 }
 
+/* A type-9 array of one fixed-width scalar type, `elem` bytes each, whose element type is
+ * one of `t0`/`t1`. The three typed readers below are this with their own types. */
+static void* read_scalar_array(const char* path, const char* key, uint32_t t0, uint32_t t1,
+                               size_t elem, const char* what, int* out_n) {
+    if (out_n) *out_n = 0;
+    uint32_t vtype, atype;
+    uint64_t alen;
+    FILE* f = seek_kv(path, key, &vtype);
+    if (!f) return NULL;
+    void* result = NULL;
+    if (vtype == 9 && read_u32(f, &atype) && read_u64(f, &alen) && (atype == t0 || atype == t1)) {
+        if (alen > GGUF_MAX_STR_ARRAY) {
+            fprintf(stderr, "gguf: %s-array '%s' len %llu exceeds GGUF_MAX_STR_ARRAY=%u; refusing\n",
+                    what, key, (unsigned long long)alen, (unsigned)GGUF_MAX_STR_ARRAY);
+        } else if ((result = calloc(alen ? alen : 1, elem))) {
+            uint64_t got = fread(result, elem, alen, f);
+            if (out_n) *out_n = (int)got;   // actually-read count, not claimed alen
+        }
+    }
+    fclose(f);
+    return result;
+}
+
 /* Same walk for an INT32 array. tokenizer.ggml.token_type is one, and without it there is
  * no way to tell an added token — a literal run of spaces, say — from an ordinary merge. */
 int32_t* gguf_read_i32_array(const char* path, const char* key, int* out_n) {
-    if (out_n) *out_n = 0;
-    FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    uint32_t magic;
-    if (!read_u32(f, &magic) || magic != GGUF_MAGIC) { fclose(f); return NULL; }
-    uint32_t version; uint64_t n_tensors, n_kv;
-    read_u32(f, &version); read_u64(f, &n_tensors); read_u64(f, &n_kv);
-    int32_t* result = NULL;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        char k[512] = {0};
-        uint32_t vtype;
-        if (!read_string(f, k, sizeof(k)) || !read_u32(f, &vtype)) break;
-        if (strcmp(k, key) == 0 && vtype == 9) {
-            uint32_t atype; uint64_t alen;
-            if (!read_u32(f, &atype) || !read_u64(f, &alen)) break;
-            if (atype != 5 && atype != 4) break;          /* INT32 or UINT32 */
-            if (alen > GGUF_MAX_STR_ARRAY) {
-                fprintf(stderr, "gguf: i32-array '%s' len %llu exceeds GGUF_MAX_STR_ARRAY=%u; refusing\n",
-                        key, (unsigned long long)alen, (unsigned)GGUF_MAX_STR_ARRAY);
-                break;
-            }
-            result = (int32_t*)calloc(alen ? alen : 1, sizeof(int32_t));
-            if (!result) break;
-            uint64_t got = fread(result, sizeof(int32_t), alen, f);
-            if (out_n) *out_n = (int)got;
-            break;
-        }
-        if (!skip_value(f, vtype)) break;
-    }
-    fclose(f);
-    return result;
+    return (int32_t*)read_scalar_array(path, key, 5, 4, sizeof(int32_t), "i32", out_n);  /* INT32 or UINT32 */
 }
 
 float* gguf_read_f32_array(const char* path, const char* key, int* out_n) {
-    if (out_n) *out_n = 0;
-    FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    uint32_t magic;
-    if (!read_u32(f, &magic) || magic != GGUF_MAGIC) { fclose(f); return NULL; }
-    uint32_t version; uint64_t n_tensors, n_kv;
-    read_u32(f, &version); read_u64(f, &n_tensors); read_u64(f, &n_kv);
-    float* result = NULL;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        char k[512] = {0};
-        uint32_t vtype;
-        if (!read_string(f, k, sizeof(k)) || !read_u32(f, &vtype)) break;
-        if (strcmp(k, key) == 0 && vtype == 9) {
-            uint32_t atype; uint64_t alen;
-            if (!read_u32(f, &atype) || !read_u64(f, &alen) || atype != 6) break;  // 6 = FLOAT32
-            if (alen > GGUF_MAX_STR_ARRAY) {
-                fprintf(stderr, "gguf: f32-array '%s' len %llu exceeds GGUF_MAX_STR_ARRAY=%u; refusing\n",
-                        key, (unsigned long long)alen, (unsigned)GGUF_MAX_STR_ARRAY);
-                break;
-            }
-            result = (float*)calloc(alen ? alen : 1, sizeof(float));
-            if (!result) break;
-            uint64_t got = fread(result, sizeof(float), alen, f);
-            if (out_n) *out_n = (int)got;   // actually-read count, not claimed alen
-            break;
-        }
-        if (!skip_value(f, vtype)) break;
-    }
-    fclose(f);
-    return result;
+    return (float*)read_scalar_array(path, key, 6, 6, sizeof(float), "f32", out_n);      /* FLOAT32 */
 }
 
 uint8_t* gguf_read_bool_array(const char* path, const char* key, int* out_n) {
-    if (out_n) *out_n = 0;
-    FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    uint32_t magic;
-    if (!read_u32(f, &magic) || magic != GGUF_MAGIC) { fclose(f); return NULL; }
-    uint32_t version; uint64_t n_tensors, n_kv;
-    read_u32(f, &version); read_u64(f, &n_tensors); read_u64(f, &n_kv);
-    uint8_t* result = NULL;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        char k[512] = {0};
-        uint32_t vtype;
-        if (!read_string(f, k, sizeof(k)) || !read_u32(f, &vtype)) break;
-        if (strcmp(k, key) == 0 && vtype == 9) {
-            uint32_t atype; uint64_t alen;
-            if (!read_u32(f, &atype) || !read_u64(f, &alen)) break;
-            if (atype != 7) break;                        /* BOOL */
-            if (alen > GGUF_MAX_STR_ARRAY) {
-                fprintf(stderr, "gguf: bool-array '%s' len %llu exceeds GGUF_MAX_STR_ARRAY=%u; refusing\n",
-                        key, (unsigned long long)alen, (unsigned)GGUF_MAX_STR_ARRAY);
-                break;
-            }
-            result = (uint8_t*)calloc(alen ? alen : 1, 1);
-            if (!result) break;
-            uint64_t got = fread(result, 1, alen, f);
-            if (out_n) *out_n = (int)got;
-            break;
-        }
-        if (!skip_value(f, vtype)) break;
-    }
-    fclose(f);
-    return result;
+    return (uint8_t*)read_scalar_array(path, key, 7, 7, 1, "bool", out_n);               /* BOOL */
 }
 
 // ── Dequantization ───────────────────────────────────────────────────────────
@@ -1000,15 +1140,13 @@ static int kvb_str(gguf_writer* w, const char* s) {
     return kvbuf(w, s, (size_t)n);
 }
 
-/* A key longer than GGUF_MAX_NAME is refused rather than written, because gguf_open
- * strncpy's it into a 128-byte field: the file would be valid and the key would come
- * back a different key. Same argument as the duplicate tensor name below. */
+/* A key of any length is written: gguf_open keeps a key of GGUF_MAX_NAME bytes or more
+ * whole beside the inline field, and llama.cpp sets no bound on keys. This used to refuse
+ * such keys because the reader cut them to 127 bytes and the key came back a different key. */
 static int kv_begin(gguf_writer* w, const char* key, uint32_t type) {
     if (!w || w->failed) return -1;
     if (w->phase != 0)   return gw_fail(w, "metadata added after the first tensor byte", key);
     if (!key || !*key)   return gw_fail(w, "empty metadata key", NULL);
-    if (strlen(key) >= GGUF_MAX_NAME)
-        return gw_fail(w, "metadata key longer than GGUF_MAX_NAME, which the reader truncates", key);
     if (kvb_str(w, key) || kvb_u32(w, type)) return -1;
     w->n_kv++;
     return 0;
@@ -1162,7 +1300,7 @@ int gguf_write_tensor_decl(gguf_writer* w, const char* name, uint32_t ndim,
     if (w->phase != 0) return gw_fail(w, "tensor declared after the first tensor byte", name);
     if (!name || !*name) return gw_fail(w, "empty tensor name", NULL);
     if (strlen(name) >= GGUF_MAX_NAME)
-        return gw_fail(w, "tensor name longer than GGUF_MAX_NAME, which the reader drops", name);
+        return gw_fail(w, "tensor name of GGUF_MAX_NAME bytes or more, which the reader refuses", name);
     if (ndim < 1 || ndim > 4 || !shape)
         return gw_fail(w, "tensor needs 1 to 4 dimensions", name);
     if (w->n_t >= GGUF_MAX_TENSORS)

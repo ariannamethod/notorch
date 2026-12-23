@@ -72,7 +72,13 @@ class _GGUFFile(Structure):
                 ("embed_dim", c_int), ("ffn_dim", c_int), ("vocab_size", c_int),
                 ("ctx_len", c_int),
                 ("rope_freq_base", c_float), ("rms_eps", c_float),
-                ("arch", c_char * 64)]
+                ("arch", c_char * 64),
+                # path and kv_long_key close the struct on the C side. path went missing
+                # here when it was added there, and nothing noticed: every field above kept
+                # its offset, so only sizeof disagreed (443576 against 444600 on x86_64),
+                # and the gate that compares sizeof was not part of make test. It is now.
+                ("path", c_char * 1024),
+                ("kv_long_key", c_void_p)]
 
 
 def find_library(path: str | None = None) -> str:
@@ -110,6 +116,10 @@ class Notorch:
         lib.gguf_find_tensor.restype = c_int
         lib.gguf_dequant.argtypes = [POINTER(_GGUFFile), c_int]
         lib.gguf_dequant.restype = POINTER(c_float)
+        # gguf_dequant hands back a malloc'd buffer the caller frees. The symbol is resolved
+        # through the library's own handle, so it is the free that matches its malloc.
+        lib.free.argtypes = [c_void_p]
+        lib.free.restype = None
         lib.gguf_dequant_row.argtypes = [POINTER(_GGUFFile), c_int, c_uint64,
                                          POINTER(c_float)]
         lib.gguf_dequant_row.restype = c_int
@@ -182,11 +192,17 @@ class Tensor:
 
     def dequant(self):
         """Dequantize the whole tensor to f32. Allocates n_elements floats."""
-        ptr = self._gguf._nt.lib.gguf_dequant(self._gguf._f, self.index)
+        lib = self._gguf._nt.lib
+        ptr = lib.gguf_dequant(self._gguf._f, self.index)
         if not ptr:
             raise RuntimeError(f"gguf_dequant failed for {self.name}")
-        buf = (c_float * self.n_elements)()
-        ctypes.memmove(buf, ptr, self.n_elements * 4)
+        try:
+            buf = (c_float * self.n_elements)()
+            ctypes.memmove(buf, ptr, self.n_elements * 4)
+        finally:
+            # The C buffer was never freed: every call kept n_elements * 4 bytes alive for
+            # the life of the process, 60 MiB of peak RSS for 64 calls on a 1 MiB tensor.
+            lib.free(ptr)
         return buf
 
     def dequant_row(self, row: int, out=None):

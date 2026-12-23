@@ -21,6 +21,10 @@
 #define GGUF_TYPE_BF16 30
 
 #define GGUF_MAX_TENSORS 2048   // covers Llama-70B-class (~723 tensors); loader fails loud beyond this
+/* Inline name field. A tensor name must be shorter (llama.cpp's own bound is 64, so every
+ * file it loads fits); gguf_open refuses a longer one. A metadata key may be any length:
+ * shorter ones live in gguf_kv.key, longer ones in gguf_file.kv_long_key — read keys
+ * through gguf_kv_key, which knows both. */
 #define GGUF_MAX_NAME    128
 #define GGUF_MAX_KV      128
 #define GGUF_MAX_STR_ARRAY (1u<<21)  // 2M — covers 256K-vocab tokenizers; reject crafted huge alen
@@ -35,7 +39,7 @@ typedef struct {
 } gguf_tensor_info;
 
 typedef struct {
-    char     key[GGUF_MAX_NAME];
+    char     key[GGUF_MAX_NAME];   /* empty when the key is GGUF_MAX_NAME bytes or longer */
     uint32_t type;
     union {
         uint32_t u32;
@@ -81,6 +85,12 @@ typedef struct {
     float rms_eps;
     char arch[64];
     char path[1024];     /* the path this was opened from — the array readers re-scan by it */
+
+    /* Metadata keys of GGUF_MAX_NAME bytes or more, whole. NULL unless the file has one —
+     * no file llama.cpp's converters write does — and then GGUF_MAX_KV pointers, entry i
+     * holding the key of kv[i] wherever kv[i].key is empty. Last in the struct so that every
+     * field above keeps the offset it had; gguf_close frees it. */
+    char** kv_long_key;
 } gguf_file;
 
 // Open and parse a GGUF file. Returns NULL on failure.
@@ -111,9 +121,14 @@ float* gguf_dequant(const gguf_file* gf, int tensor_idx);
 // no decoder.
 int gguf_dequant_row(const gguf_file* gf, int tensor_idx, uint64_t row, float* dst);
 
-// Get cached metadata by key. Array entries retain type 9 only (not values);
-// use the path-based array readers below for their contents. NULL if not found.
+// Get cached metadata by key, compared whole at any length. Array entries retain type 9
+// only (not values); use the path-based array readers below for their contents. NULL if
+// not found. The first GGUF_MAX_KV keys are cached; the path readers see every key.
 const gguf_kv* gguf_get_kv(const gguf_file* gf, const char* key);
+
+// The whole key of an entry gguf_get_kv returned (or of gf->kv[i]), at any length.
+// NULL for a pointer that is not one of gf's cached entries.
+const char* gguf_kv_key(const gguf_file* gf, const gguf_kv* kv);
 
 // Read a GGUF type-9 string array (e.g. "tokenizer.ggml.tokens" / ".merges") by key.
 // Re-scans the file (arrays are skipped during gguf_open). Returns malloc'd char**
@@ -126,7 +141,9 @@ char** gguf_read_str_array(const char* path, const char* key, int* out_n);
  * Caller frees each NUL-terminated record and the array. */
 char** gguf_read_fixed_str_array(const char* path, const char* key, int record_bytes, int* out_n);
 
-// One string metadata value by key, read without loading tensor data. Returns 0 on success.
+// One string metadata value by key, read without loading tensor data, at any length. Returns
+// 0 with the whole value; -1, with out empty, if the key is absent, not a string, or the
+// value does not fit in cap bytes with its NUL — never a value cut to fit.
 int gguf_read_str_kv(const char* path, const char* key, char* out, int cap);
 
 // One integer metadata value by key (u32, i32, bool or u64). Returns 0 on success.
@@ -183,10 +200,11 @@ void gguf_print_info(const gguf_file* gf);
  * this library cannot read. 32 is also the GGUF default, so the key is left unwritten.
  *
  * What the reader on the other side can give back, and therefore what a round trip should
- * expect: keys are truncated to GGUF_MAX_NAME, so a longer one is refused here rather than
- * silently shortened there; a string value longer than 255 bytes is dropped by gguf_open's
- * kv union and readable only through gguf_read_str_kv; arrays are skipped by gguf_open
- * entirely and come back through gguf_read_str_array / _i32_array / _f32_array.
+ * expect: keys come back whole at any length (gguf_kv_key); a tensor name must be shorter
+ * than GGUF_MAX_NAME, because gguf_open refuses a longer one, so it is refused here first;
+ * a string value longer than 255 bytes is present in gguf_open's kv union with an empty
+ * cached value and comes back whole through gguf_read_str_kv; arrays are skipped by
+ * gguf_open entirely and come back through gguf_read_str_array / _i32_array / _f32_array.
  *
  * Every integer goes to the file little-endian, byte for byte as this machine holds it,
  * which is what the reader's fread assumes on the way back in. Neither side is portable
@@ -201,7 +219,7 @@ typedef struct gguf_writer gguf_writer;
 // Create (truncating) `path`. NULL if it cannot be opened.
 gguf_writer* gguf_write_open(const char* path);
 
-// Metadata, declaration phase only. `key` must be shorter than GGUF_MAX_NAME.
+// Metadata, declaration phase only. `key` is any non-empty C string.
 int gguf_write_kv_str (gguf_writer* w, const char* key, const char* val);
 int gguf_write_kv_u32 (gguf_writer* w, const char* key, uint32_t val);
 int gguf_write_kv_i32 (gguf_writer* w, const char* key, int32_t val);

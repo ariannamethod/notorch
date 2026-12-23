@@ -1389,9 +1389,11 @@ you happen to want numpy. But nothing here requires it.
 
 The binding is [python/notorch.py](python/notorch.py). What can silently
 break in a layer like this is the struct layout — a field description that has drifted
-reads its neighbours and reports them as data — so `make test_python MODEL=your.gguf`
-compares every offset ctypes believes in against what the C compiler actually emitted,
-then checks a real model through both paths.
+reads its neighbours and reports them as data — so `make test_python`, part of `make test`,
+checks that the binding and the C structs have the same fields, compares every offset and
+size ctypes believes in against what the C compiler actually emitted, reads back a GGUF it
+writes itself, and checks that `dequant()` frees what the library allocated. With
+`MODEL=your.gguf` it then checks a real model through both paths.
 
 ---
 
