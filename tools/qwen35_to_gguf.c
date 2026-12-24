@@ -231,6 +231,7 @@ done:
 
 static int is_false(const char *v){return v && !strncmp(v,"false",5);}
 static int convert_tokenizer(const char *input,const char *out) {
+    /* Qwen3's regex, letters without marks: pre-type "qwen3", NFC-checked like "qwen35". */
     const char *pattern="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
     /* The official Qwen3.5 regex, marks inside words: pre-type "qwen35". */
     const char *marks="(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
@@ -283,7 +284,7 @@ static int convert_tokenizer(const char *input,const char *out) {
     }
     if(bad || !(w=start(out,partial,sizeof(partial))))goto done;
     gguf_write_kv_str(w,"general.architecture","qwen35");gguf_write_kv_str(w,"tokenizer.ggml.model","gpt2");
-    gguf_write_kv_str(w,"tokenizer.ggml.pre",strcmp(regex,pattern)?"qwen35":"qwen35-ascii");gguf_write_kv_bool(w,"tokenizer.ggml.add_bos_token",0);
+    gguf_write_kv_str(w,"tokenizer.ggml.pre",strcmp(regex,pattern)?"qwen35":"qwen3");gguf_write_kv_bool(w,"tokenizer.ggml.add_bos_token",0);
     gguf_write_kv_str_array(w,"tokenizer.ggml.tokens",(const char *const*)tokens,nv);
     gguf_write_kv_str_array(w,"tokenizer.ggml.merges",(const char *const*)merges,nm);
     gguf_write_kv_i32_array(w,"tokenizer.ggml.token_type",types,nv);

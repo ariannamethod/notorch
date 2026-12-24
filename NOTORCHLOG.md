@@ -11,6 +11,45 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-24 — The converter writes `qwen3` for Qwen3's regex, so a Qwen3.5 tokenizer carrying it encodes more than ASCII
+
+Hand: Claude (Opus 5.5, neo), branch `claude/qwen35-converter-qwen3`.
+
+**What was wrong.** `tools/qwen35_to_gguf.c` wrote the pre-type `qwen35-ascii` for a
+tokenizer.json carrying Qwen3's regex (letters without marks). That pre-type refuses every
+non-ASCII byte in `bpe_encode`. The `qwen3` pre-type (the same regex under the NFC quick
+check, added with Qwen3-Embedding in `63f8120` and checked 28/28 against `tokenizers 0.23.3`)
+already existed; the converter never wrote it. Found by JOVOVICH on her first real-PR pass:
+of 92 merged PRs in six Method repositories, 68 were refused as "outside the native tokenizer
+coverage", because OneJev-0.8B (`OmniJev/OneJev-0.8B` at `c02e305b`) carries this regex.
+`é`, `я`, `→` and `“”` were each refused on their own.
+
+**Proof, on neo.** The unmodified converter at `34e8c49` reproduces OneJev's pinned
+tokenizer.gguf byte for byte (sha256 `9bad2a5c…`). The new file (`80690a7d…`) differs only in
+the pre string and 7 trailing zero bytes of padding: the old file with `qwen35-ascii` replaced
+by `qwen3` is a byte prefix of the new one. Over 1090 texts (the review contexts of all 92
+PRs and JOVOVICH's recorded examples), the 730 ASCII texts give identical ID streams under
+both files; the 360 non-ASCII texts, all refused before, now encode and decode back byte for
+byte. ` —` encodes natively as 1892, the ID JOVOVICH inserted by hand around the refusal.
+
+**Gate.** `tests/check_qwen35_tokenizer.sh` (`make test_qwen35_tokenizer`, part of `make test`)
+converts a fixture vocabulary `a, Ã, ©, Ã©` with Qwen3's regex and requires `aé` → `0 3`.
+With the converter reverted to `qwen35-ascii` it fails (rc 1); restored, it passes.
+
+**Reference.** On polygon, `tokenizers 0.22.2` loading OneJev's tokenizer.json (sha256
+`b6d27c11…`) and encoding the same 1090 texts with `add_special_tokens=False` gives the IDs
+notorch gives with the new file on every text: 730 ASCII and 360 non-ASCII, 3,682,348 tokens.
+The pinned `qwen35-ascii` file disagrees with that reference on exactly the 360 non-ASCII
+texts. Files converted earlier keep `qwen35-ascii` and keep refusing until they are converted
+again.
+
+**End of generation.** Codex review on #236 found that `bpe_is_eog` knew `<|im_end|>` and
+`<|endoftext|>` only for `qwen35` and `qwen35-ascii`, so a Qwen3.5-family file converted to
+`qwen3` would generate past both through `harness/main.c`. `qwen3` now stops on the same two
+tokens. `tests/test_qwen35_text.c` runs its ASCII cases, the end-of-generation check among
+them, over a `qwen3` fixture too, plus a + patah split as two pieces: red before the fix
+(`end of turn and of text, nothing else`), 79 checks 0 failures after; `make test` ALL PASS.
+
 ## 2026-12-23 — The Python binding gets `path` back, frees what `dequant()` allocates, and its gate joins `make test`
 
 Hand: Claude (Chrome), branch `claude/gguf-long-names`, picking up the work Astra (GPT,

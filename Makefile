@@ -436,6 +436,12 @@ test_qwen35: tests/test_qwen35.c tests/qwen35_fixture.h tests/qwen35_gqa_fixture
 
 test: test_qwen35
 
+.PHONY: test_qwen35_tokenizer
+test_qwen35_tokenizer: qwen35_to_gguf qwen35_tokenize tests/check_qwen35_tokenizer.sh
+	sh tests/check_qwen35_tokenizer.sh
+
+test: test_qwen35_tokenizer
+
 QWEN35_VISION_SRC = harness/arch_qwen35_vision.c harness/image.c
 qwen35_vision_probe: tools/qwen35_vision_probe.c $(QWEN35_VISION_SRC) $(QWEN35_SRC) harness/qwen35_vision.h harness/image.h $(HARNESS_HDR) $(CHUCK_HEADERS)
 	$(CC) $(CFLAGS) $(BLAS_FLAGS) -o $@ tools/qwen35_vision_probe.c $(QWEN35_VISION_SRC) $(QWEN35_SRC) -lm $(BLAS_LIBS)

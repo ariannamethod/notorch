@@ -57,8 +57,10 @@ literal CONTROL/USER_DEFINED tokens for complete chat prompts; ordinary
 (`\p{M}` from `examples/unicode_marks.h`). It is ported over codepoints in the
 reference's leftmost-first order, and its `(?i)` folds `'ſ` to `'s` as the
 reference does; llama.cpp's `[sS]` does not. The converter writes `qwen35` for
-the official tokenizer.json and `qwen35-ascii`, byte for byte as before, for
-the older regex; merges are read as pairs or as `"a b"` strings. NFC is a
+the official tokenizer.json and `qwen3` for Qwen3's older regex, letters
+without marks, under the same NFC check. Tokenizer files converted earlier
+with `qwen35-ascii` still load and still refuse non-ASCII. Merges are read as
+pairs or as `"a b"` strings. NFC is a
 UAX #15 quick check: invalid UTF-8, or a codepoint in `qwen35_refuse`
 (`examples/unicode_qwen35.h`: NFC_QC No or Maybe, 108 marks the reference's
 Unicode 9.0 ccc table orders as starters, 4,433 Unicode 16 codepoints its regex

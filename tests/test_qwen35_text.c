@@ -89,6 +89,14 @@ int main(void) {
     ids[0]=1234;CHECK(bpe_encode_special(q,"\xe2\x84\xab<|im_start|>",ids,100)==0 && ids[0]==1234,"special path refuses too");
     bpe_free(q);
 
+    /* "qwen3", what the converter writes for Qwen3's regex: the same turn and text ends,
+     * and a mark is punctuation, so a + patah is two pieces where "qwen35" made one word. */
+    bpe_tokenizer *w=fixture("qwen3",merges,14+np);if(!w)return 1;
+    ascii_cases(w);
+    check(w,"a\xd6\xb7",(int[]){97,214,183},3);
+    refused(w,"\xc3");
+    bpe_free(w);
+
     /* Every ASCII string of up to four characters over an alphabet with every pair merged
      * splits under "qwen35" exactly as under "qwen35-ascii". */
     const char *alpha="a1's Re\t\n!";char dense[100][16];int nd=0,same=0,total=0;
