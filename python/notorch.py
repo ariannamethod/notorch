@@ -135,6 +135,14 @@ class Notorch:
         lib.nt_qmv_set_thread_min.argtypes = [ctypes.c_long]
         lib.nt_qmv_set_thread_min.restype = None
 
+    def training(self, *, seed=None):
+        """Own the process-wide CPU tape for a single training context."""
+        if __package__:
+            from .notorch_train import Training
+        else:
+            from notorch_train import Training
+        return Training(self.lib, seed)
+
     # ── kernels ─────────────────────────────────────────────────────────────
 
     def qmatvec(self, out, packed, dtype: int, x, m: int, k: int) -> int:

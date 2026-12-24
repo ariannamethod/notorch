@@ -11,6 +11,47 @@ a concise capability summary in the README too. When in doubt: it goes here firs
 
 Newest entries on top.
 
+## 2026-12-24 — A Python Llama takes the eighth step with Classic Chuck
+
+Hand: Astra (Codex), branch `codex/python-llama-training-step`.
+
+**Training.** `Notorch.training()` owns the CPU tape in the shared build.
+Python declares the weights and graph. C runs embedding, RMSNorm with an
+explicit epsilon, split-half RoPE, causal attention, SwiGLU, cross-entropy,
+backpropagation, accumulation, clipping and the optimizer. The Llama example
+uses Classic Chuck through the checked legacy action. AdamW is available as
+a control. The binding keeps one slot per parameter across graph rewinds.
+
+**Continuation.** The same-build checkpoint carries named shapes and decay
+flags, float32 weights, both moments and slot clocks. Classic Chuck also
+carries its global state, per-slot histories and noise RNG. Saving between
+microbatches is refused. A temporary file replaces the old checkpoint only
+after a completed write and sync. The caller supplies the next batch and
+learning rate. The loader checks all tensor payloads before installing them.
+
+**CPU checks.** Linux x86-64, AMD EPYC 9V74, native SIMD, float32.
+`make test_python BLAS_FLAGS=-DUSE_SIMD BLAS_LIBS=-lpthread BLAS_NAME=SIMD`
+passed the binding suite and four training tests. A deliberately interrupted
+write left the previous file intact. A zeroed Chuck record was rejected
+before changing weights. The two-layer test (width 32, four heads, FF 64,
+vocabulary 64) matched the next step in a new Python process. In a negative
+control, retaining weights, moments and clocks but dropping Chuck history
+left the pre-update loss identical and changed 17 of 21 weights on step 8.
+
+- With vocabulary 384 and two 512-token fixture windows per update, the
+  same two-layer graph averaged losses and gradients, clipped at one and
+  stepped at 0.00015. Step 8 matched direct `nt_tape_chuck_step` weights.
+  Restarting at step 7 reproduced all 65 checkpoint entries byte for byte.
+- Nano shape (13 layers, width 576, nine heads, FF 1536, vocabulary 32000,
+  88,636,608 parameters). Eight consecutive eight-token fixture windows,
+  seed 2026, clip one, LR 0.00001. After restoring step 7 in a new process
+  the eighth loss (10.346118), pre-clip norm (18.225712), all 120 weight
+  and moment pairs, clocks and Chuck state matched uninterrupted training.
+- A separate tiny comparison with NanoLlama's bfloat16 RoPE cache gave
+  max absolute logit and gradient gaps of 0.00435 and 0.00211. With float32
+  tables on both sides these fell to 1.20e-6 and 5.37e-7 or less. The
+  binding uses the native float32 path.
+
 ## 2026-12-24 — The converter writes `qwen3` for Qwen3's regex, so a Qwen3.5 tokenizer carrying it encodes more than ASCII
 
 Hand: Claude (Opus 5.5, neo), branch `claude/qwen35-converter-qwen3`.
