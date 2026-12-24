@@ -206,6 +206,7 @@ libnotorch_gpu.a: $(PEN7_LIB_OBJ) notorch.c notorch.h gguf.c gguf.h notorch_cuda
 # ctypes believes in against what the C compiler actually produced.
 test_python: shared gguf_layout
 	./gguf_layout | NOTORCH_LIB=./libnotorch.$(SOEXT) python3 python/test_binding.py - $(MODEL)
+	NOTORCH_LIB=./libnotorch.$(SOEXT) python3 python/test_training.py
 
 gguf_layout: tests/gguf_layout.c gguf.h
 	$(CC) -O2 -I. tests/gguf_layout.c -o gguf_layout
@@ -224,8 +225,8 @@ endif
 
 shared: libnotorch.$(SOEXT)
 
-libnotorch.$(SOEXT): pen7.c pen7.h harness/arch_penelope.c harness/penelope_internal.h harness/runtime.c notorch.c notorch.h gguf.c gguf.h spa_agent.c spa_agent.h spa_binding.c spa_binding.h sentencepiece.c sentencepiece.h sha256.c sha256.h Makefile $(CHUCK_HEADERS)
-	$(CC) $(CFLAGS) $(BLAS_FLAGS) -fPIC -shared -o libnotorch.$(SOEXT) notorch.c gguf.c spa_agent.c spa_binding.c sentencepiece.c sha256.c pen7.c harness/arch_penelope.c harness/runtime.c -lm $(BLAS_LIBS)
+libnotorch.$(SOEXT): python/training.c pen7.c pen7.h harness/arch_penelope.c harness/penelope_internal.h harness/runtime.c notorch.c notorch.h gguf.c gguf.h spa_agent.c spa_agent.h spa_binding.c spa_binding.h sentencepiece.c sentencepiece.h sha256.c sha256.h Makefile $(CHUCK_HEADERS)
+	$(CC) $(CFLAGS) $(BLAS_FLAGS) -fPIC -shared -o libnotorch.$(SOEXT) python/training.c notorch.c gguf.c spa_agent.c spa_binding.c sentencepiece.c sha256.c pen7.c harness/arch_penelope.c harness/runtime.c -lm $(BLAS_LIBS)
 	@echo "Built: libnotorch.$(SOEXT) ($(BLAS_NAME)) — load it with any FFI"
 
 # Complete SPA text host: train a small native body, act, learn and resume.

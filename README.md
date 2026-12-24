@@ -1395,6 +1395,22 @@ size ctypes believes in against what the C compiler actually emitted, reads back
 writes itself, and checks that `dequant()` frees what the library allocated. With
 `MODEL=your.gguf` it then checks a real model through both paths.
 
+**The same library can train a Llama from Python.** The [example](examples/train_llama.py)
+uses Classic Chuck on the CPU. Python builds the graph, and C computes the
+forward pass, gradients and weight updates.
+
+```sh
+make shared
+PYTHONPATH=python python3 examples/train_llama.py
+```
+
+Use [`Notorch.training()`](python/notorch_train.py) as a context manager.
+Declare parameters once. For several equal-length sequences, call
+`backward(loss)` and `accumulate()` per sequence, then `average_gradients()`,
+`clip_grad_norm(1.0)`, `chuck(lr)` and `zero_grad()`. The same-build
+`save(path)` and `load(path)` carry weights and optimizer state across
+processes. Supply the next tokens and learning rate in the caller.
+
 ---
 
 ## js edition — notorch.js
